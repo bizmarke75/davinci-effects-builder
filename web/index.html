@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>337 West // DaVinci Effects Builder</title>
+  <style>
+    :root {
+      --bg: #08080a;
+      --panel: #111317;
+      --panel-alt: #171a20;
+      --border: #262a33;
+      --text: #d6d0c5;
+      --muted: #8a867e;
+      --crimson: #bc151d;
+      --crimson-hi: #df242d;
+      --cyan: #3ab0e8;
+      --green: #38b872;
+      --amber: #e29f37;
+      --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: #0c0d10;
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-size: 13px;
+    }
+    .brand-bar { width: 4px; height: 22px; background: var(--crimson); }
+    .brand small { color: var(--muted); font-weight: 500; letter-spacing: 0.05em; }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 3px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.live { color: var(--green); border-color: rgba(56,184,114,.35); }
+    .pill.warn { color: var(--amber); border-color: rgba(226,159,55,.4); }
+    .pill.crimson { color: #ff6b72; border-color: rgba(188,21,29,.55); background: rgba(188,21,29,.12); }
+
+    button, select, input[type="text"], input[type="number"] {
+      font-family: inherit;
+      font-size: 12px;
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      padding: 5px 10px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover { border-color: #495163; background: #1e222b; }
+    button.primary {
+      background: var(--crimson);
+      border-color: var(--crimson);
+      color: #fff;
+    }
+    button.primary:hover { background: var(--crimson-hi); border-color: var(--crimson-hi); }
+    button.cyan { border-color: rgba(58,176,232,.5); color: var(--cyan); }
+    button.small { padding: 3px 7px; font-size: 11px; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      flex: 1;
+      min-height: 0;
+    }
+    aside {
+      border-right: 1px solid var(--border);
+      background: #0d0f13;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+    }
+    .side-section {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .side-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--muted);
+      margin-bottom: 8px;
+      font-weight: 700;
+    }
+    .list-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+      margin-bottom: 6px;
+      cursor: pointer;
+      transition: border-color 0.12s;
+    }
+    .list-item:hover { border-color: #485060; }
+    .list-item.active { border-color: var(--crimson); background: #181316; }
+    .list-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .list-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+    main {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .workspace {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+    }
+    .empty-state {
+      text-align: center;
+      color: var(--muted);
+      padding: 60px 24px;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      max-width: 620px;
+      margin: 40px auto;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .card-title { font-weight: 700; font-size: 14px; letter-spacing: 0.03em; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+    .grid-fx { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin-top: 10px; }
+
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+
+    .beat-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 8px;
+      background: #0b0c0f;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      max-height: 92px;
+      overflow-y: auto;
+      margin-top: 6px;
+    }
+    .beat-pin {
+      font-family: var(--mono);
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 3px;
+      background: #171b22;
+      border: 1px solid #2b3342;
+      color: #88b9e6;
+      cursor: pointer;
+    }
+    .beat-pin:hover { border-color: var(--cyan); }
+    .beat-pin.hit {
+      background: var(--crimson);
+      border-color: var(--crimson-hi);
+      color: #fff;
+      font-weight: 700;
+    }
+
+    .fx-box {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+    }
+    .fx-box.on { border-color: rgba(188,21,29,.65); background: #191519; }
+    .fx-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .fx-top label { display: flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; font-size: 12px; }
+    .fx-params { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .param-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+    .param-row input[type="range"] { flex: 1; accent-color: var(--crimson); }
+    .param-val { font-family: var(--mono); color: var(--text); min-width: 44px; text-align: right; }
+
+    .console {
+      height: 118px;
+      background: #07080a;
+      border-top: 1px solid var(--border);
+      padding: 8px 14px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #9ea8b8;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      width: 520px;
+      max-width: 94vw;
+      padding: 16px;
+    }
+    .colab-box {
+      background: #0b0d11;
+      border: 1px solid #263140;
+      border-radius: 4px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #a9d1f5;
+      white-space: pre-wrap;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-bar"></div>
+      <div>337 WEST // DAVINCI EFFECTS BUILDER <small>HMS STAGE 2 &amp; 3</small></div>
+    </div>
+    <div class="top-actions">
+      <span id="pipelinePill" class="pill">G:\My Drive\DaVinci_Hook_Pipeline</span>
+      <button onclick="buildMasterPack()" class="cyan">Build Reusable Master .drfx</button>
+      <button onclick="refreshState()">Refresh</button>
+      <button onclick="openSettings()">Settings</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="side-section">
+        <div class="side-title">
+          <span>HMS Stage-1 Runs</span>
+          <select id="importPreset" title="Default preset for imported runs">
+            <option value="PAINLESS">PAINLESS</option>
+            <option value="PUBLIC_EXECUTION">PUBLIC EXECUTION</option>
+            <option value="DOC_BTM">DOC / BTM</option>
+            <option value="CLEAN_DAYLIGHT">DAYLIGHT</option>
+          </select>
+        </div>
+        <div id="hmsRunsList"></div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">
+          <span>Pipeline Hooks (G:\)</span>
+          <span id="hookCount" class="pill">0</span>
+        </div>
+        <div id="hooksList"></div>
+      </div>
+    </aside>
+
+    <main>
+      <div class="workspace" id="workspace">
+        <div class="empty-state">
+          <h3>Select a Pipeline Hook or Import an HMS Run</h3>
+          <p>Click <strong>Import</strong> next to any run in the HMS Stage-1 feed on the left to load its shots, trimmed master WAV, and beat timestamps into the Resolve Free FX Rack.</p>
+        </div>
+      </div>
+      <div class="console" id="console">[dveb] Ready. Connected to local DaVinci Effects Builder server.</div>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal">
+      <div class="card-head">
+        <span class="card-title">Studio Paths &amp; Drive Sync Settings</span>
+        <button class="small" onclick="closeSettings()">Close</button>
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>Hook Management System (HMS) Repo Root</label>
+        <input type="text" id="cfgHmsRoot" />
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>Shared Google Drive Pipeline Root (Mounted G:\)</label>
+        <input type="text" id="cfgPipelineRoot" />
+      </div>
+      <div class="field" style="margin-bottom:14px;">
+        <label>Local Videos Copy Folder</label>
+        <input type="text" id="cfgVideosDir" />
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button onclick="closeSettings()">Cancel</button>
+        <button class="primary" onclick="saveSettings()">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let APP_STATE = null;
+    let ACTIVE_HOOK = null;
+
+    function log(msg) {
+      const el = document.getElementById("console");
+      const stamp = new Date().toLocaleTimeString();
+      el.textContent += `\n[${stamp}] ${msg}`;
+      el.scrollTop = el.scrollHeight;
+    }
+
+    async function api(url, method = "GET", payload = null) {
+      const opts = { method, headers: { "Content-Type": "application/json" } };
+      if (payload !== null) opts.body = JSON.stringify(payload);
+      const res = await fetch(url, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function refreshState(keepSlug = null) {
+      try {
+        APP_STATE = await api("/api/state");
+        document.getElementById("pipelinePill").textContent = APP_STATE.config.pipeline_root;
+        renderSidebar();
+        const slugToLoad = keepSlug || (ACTIVE_HOOK && ACTIVE_HOOK.slug);
+        if (slugToLoad) {
+          const exists = APP_STATE.hooks.some(h => h.slug === slugToLoad);
+          if (exists) await loadHook(slugToLoad);
+        }
+      } catch (err) {
+        log(`ERROR loading state: ${err.message}`);
+      }
+    }
+
+    function renderSidebar() {
+      const hmsBox = document.getElementById("hmsRunsList");
+      const runs = APP_STATE.hms_runs || [];
+      if (!runs.length) {
+        hmsBox.innerHTML = `<div class="list-sub">No HMS runs found at ${APP_STATE.config.hms_root}</div>`;
+      } else {
+        hmsBox.innerHTML = runs.slice(0, 12).map(r => `
+          <div class="list-item">
+            <div class="list-row">
+              <strong>${escapeHtml(r.run_id)} · ${escapeHtml(r.slug)}</strong>
+              <button class="small primary" onclick="event.stopPropagation(); importHmsRun('${escapeAttr(r.run_id)}')">Import</button>
+            </div>
+            <div class="list-sub">${r.shot_count} shots · ${r.marker_count} beats · ${escapeHtml(r.status)}</div>
+          </div>
+        `).join("");
+      }
+
+      const hooksBox = document.getElementById("hooksList");
+      const hooks = APP_STATE.hooks || [];
+      document.getElementById("hookCount").textContent = hooks.length;
+      if (!hooks.length) {
+        hooksBox.innerHTML = `<div class="list-sub">No hooks yet. Import an HMS run above.</div>`;
+      } else {
+        hooksBox.innerHTML = hooks.map(h => {
+          const isAct = ACTIVE_HOOK && ACTIVE_HOOK.slug === h.slug;
+          const badgeClass = h.status === "mastered" ? "live" : (h.status === "export_ready" ? "warn" : "crimson");
+          return `
+            <div class="list-item ${isAct ? "active" : ""}" onclick="loadHook('${escapeAttr(h.slug)}')">
+              <div class="list-row">
+                <strong>${escapeHtml(h.slug)}</strong>
+                <span class="pill ${badgeClass}">${escapeHtml(h.status.toUpperCase())}</span>
+              </div>
+              <div class="list-sub">${escapeHtml(h.brand_lane)} · ${h.shot_count} shots · ${h.beat_count} beats</div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    async function importHmsRun(runId) {
+      const preset = document.getElementById("importPreset").value;
+      log(`Importing HMS ${runId} with preset ${preset}...`);
+      try {
+        const res = await api("/api/import-hms", "POST", { run_id: runId, preset, probe: true });
+        ACTIVE_HOOK = res.hook;
+        log(`Imported ${ACTIVE_HOOK.slug} (${ACTIVE_HOOK.shots.length} shots, ${ACTIVE_HOOK.beats.length} beats mapped).`);
+        await refreshState(ACTIVE_HOOK.slug);
+      } catch (err) {
+        log(`IMPORT ERROR: ${err.message}`);
+      }
+    }
+
+    async function loadHook(slug) {
+      try {
+        const res = await api(`/api/hooks/${encodeURIComponent(slug)}`);
+        ACTIVE_HOOK = res.hook;
+        renderSidebar();
+        renderWorkspace();
+      } catch (err) {
+        log(`LOAD ERROR: ${err.message}`);
+      }
+    }
+
+    function applyBrandLaneToAll(laneKey) {
+      const presets = APP_STATE.presets.presets;
+      if (!ACTIVE_HOOK || !presets[laneKey]) return;
+      ACTIVE_HOOK.brand_lane = laneKey;
+      for (const shot of ACTIVE_HOOK.shots) {
+        shot.preset = laneKey;
+        shot.macro_label = `Shot${shot.index}_${laneKey}`;
+        shot.fx_stack = JSON.parse(JSON.stringify(presets[laneKey].stack));
+      }
+      log(`Applied preset ${laneKey} to all ${ACTIVE_HOOK.shots.length} shots.`);
+      renderWorkspace();
+    }
+
+    function toggleHitFrame(shotIdx, frameNum) {
+      const shot = ACTIVE_HOOK.shots[shotIdx];
+      const set = new Set(shot.hit_frames || []);
+      if (set.has(frameNum)) set.delete(frameNum); else set.add(frameNum);
+      shot.hit_frames = Array.from(set).sort((a, b) => a - b);
+      renderWorkspace();
+    }
+
+    function quickPickHits(shotIdx, mode) {
+      const shot = ACTIVE_HOOK.shots[shotIdx];
+      const beats = (shot.local_beats || []).filter(b => b.local_frame >= 6 && b.local_frame <= shot.frames - 6);
+      if (mode === "clear") {
+        shot.hit_frames = [];
+      } else if (mode === "every4") {
+        shot.hit_frames = beats.filter((_, i) => i % 4 === 0).map(b => b.local_frame);
+      } else {
+        if (beats.length <= 2) {
+          shot.hit_frames = beats.map(b => b.local_frame);
+        } else {
+          shot.hit_frames = [
+            beats[Math.floor(beats.length / 3)].local_frame,
+            beats[Math.floor((beats.length * 2) / 3)].local_frame,
+          ];
+        }
+      }
+      renderWorkspace();
+    }
+
+    function toggleFxModule(shotIdx, modKey, enabled) {
+      ACTIVE_HOOK.shots[shotIdx].fx_stack[modKey].enabled = enabled;
+      renderWorkspace();
+    }
+
+    function updateFxParam(shotIdx, modKey, paramKey, val, isNum = true) {
+      ACTIVE_HOOK.shots[shotIdx].fx_stack[modKey][paramKey] = isNum ? parseFloat(val) : val;
+      const valEl = document.getElementById(`val_${shotIdx}_${modKey}_${paramKey}`);
+      if (valEl) valEl.textContent = isNum ? parseFloat(val).toFixed(3).replace(/0+$/,"").replace(/\.$/,"") : val;
+    }
+
+    function toggleBeatCut(shotIdx, enabled) {
+      ACTIVE_HOOK.shots[shotIdx].beat_cut = ACTIVE_HOOK.shots[shotIdx].beat_cut || { enabled: false, every_n_beats: 1, min_cut_frames: 6 };
+      ACTIVE_HOOK.shots[shotIdx].beat_cut.enabled = enabled;
+      renderWorkspace();
+    }
+
+    function renderWorkspace() {
+      const ws = document.getElementById("workspace");
+      if (!ACTIVE_HOOK) return;
+      const h = ACTIVE_HOOK;
+      const live = h._live || { exports: [], masters: [] };
+      const catalog = APP_STATE.presets.catalog;
+      const presets = APP_STATE.presets.presets;
+      const colabRel = APP_STATE.colab_drive_relative || "DaVinci_Hook_Pipeline";
+
+      const shotsHtml = h.shots.map((s, sIdx) => {
+        const hitSet = new Set(s.hit_frames || []);
+        const beatsHtml = (s.local_beats || []).length
+          ? s.local_beats.map(b => `
+              <span class="beat-pin ${hitSet.has(b.local_frame) ? "hit" : ""}"
+                    title="Timeline ${b.timeline_sec}s / Shot ${b.local_sec}s (Frame ${b.local_frame})"
+                    onclick="toggleHitFrame(${sIdx}, ${b.local_frame})">
+                f${b.local_frame} · ${b.local_sec.toFixed(2)}s
+              </span>
+            `).join("")
+          : `<span class="list-sub">No HMS beats mapped in this shot window.</span>`;
+
+        const fxCardsHtml = Object.keys(catalog).map(modKey => {
+          const meta = catalog[modKey];
+          const cfg = (s.fx_stack && s.fx_stack[modKey]) || meta.defaults;
+          const isOn = !!cfg.enabled;
+          let paramsHtml = "";
+          if (isOn) {
+            paramsHtml = renderModuleParams(sIdx, modKey, cfg);
+          }
+          return `
+            <div class="fx-box ${isOn ? "on" : ""}">
+              <div class="fx-top">
+                <label>
+                  <input type="checkbox" ${isOn ? "checked" : ""} onchange="toggleFxModule(${sIdx}, '${modKey}', this.checked)" />
+                  <span>${escapeHtml(meta.label)}</span>
+                </label>
+              </div>
+              ${paramsHtml ? `<div class="fx-params">${paramsHtml}</div>` : ""}
+            </div>
+          `;
+        }).join("");
+
+        const bc = s.beat_cut || { enabled: false, every_n_beats: 1, min_cut_frames: 6 };
+        return `
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <span class="card-title">${escapeHtml(s.name)}</span>
+                <span class="pill">${s.frames}f (${(s.frames / (h.timeline.fps || 24)).toFixed(2)}s)</span>
+                <span class="pill ${s.media_online ? "live" : "warn"}">${s.media_online ? "MEDIA ONLINE" : "PATH OFFLINE"}</span>
+              </div>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <label style="display:flex; align-items:center; gap:5px; font-size:12px;">
+                  <input type="checkbox" ${bc.enabled ? "checked" : ""} onchange="toggleBeatCut(${sIdx}, this.checked)" />
+                  Beat-Cut Slicer (V2 Adj)
+                </label>
+                ${bc.enabled ? `
+                  <select onchange="ACTIVE_HOOK.shots[${sIdx}].beat_cut.every_n_beats = parseInt(this.value,10)">
+                    <option value="1" ${bc.every_n_beats == 1 ? "selected" : ""}>Every Beat</option>
+                    <option value="2" ${bc.every_n_beats == 2 ? "selected" : ""}>Every 2nd Beat</option>
+                  </select>
+                ` : ""}
+                <select onchange="applyShotPreset(${sIdx}, this.value)">
+                  ${Object.keys(presets).map(pk => `<option value="${pk}" ${s.preset === pk ? "selected" : ""}>${pk}</option>`).join("")}
+                </select>
+              </div>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span class="list-sub"><strong>HMS Beat Pins</strong> — click pins to lock Shakes / Flashes / Shockwave Blur / CA pulse (${(s.hit_frames || []).length} selected):</span>
+              <div style="display:flex; gap:5px;">
+                <button class="small" onclick="quickPickHits(${sIdx}, 'auto2')">Auto 2 Hits</button>
+                <button class="small" onclick="quickPickHits(${sIdx}, 'every4')">Every 4th Beat</button>
+                <button class="small" onclick="quickPickHits(${sIdx}, 'clear')">Clear</button>
+              </div>
+            </div>
+            <div class="beat-strip">${beatsHtml}</div>
+
+            <div class="grid-fx">${fxCardsHtml}</div>
+          </div>
+        `;
+      }).join("");
+
+      const tc = h.title_card || { enabled: true, title: h.project_name, subtitle: "BIZMARKE — THE BLACK SIGNAL", style: "black_signal", duration_sec: 4.0, accent_hex: "#BC151D" };
+      const colabSnippet = `PIPELINE_DRIVE_DIR = "${colabRel}"\nHOOK_SLUG = "${h.slug}"\n# Colab path: ${live.colab_hook_dir}`;
+
+      ws.innerHTML = `
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">${escapeHtml(h.project_name)} <span class="pill">${escapeHtml(h.slug)}</span></div>
+              <div class="list-sub">${h.timeline.resolution} @ ${h.timeline.fps}fps · ${h.shots.length} shots · ${h.beats.length} HMS beats · HMS Run: ${escapeHtml(h.hms_source.run_id || "Standalone")}</div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <select onchange="applyBrandLaneToAll(this.value)" title="Apply brand lane preset to all shots">
+                ${Object.keys(presets).map(pk => `<option value="${pk}" ${h.brand_lane === pk ? "selected" : ""}>Lane: ${pk}</option>`).join("")}
+              </select>
+              <button onclick="saveActiveHook()">Save hook.json</button>
+              <button class="primary" onclick="buildActiveHook()">Build Resolve Bundle (.drfx + .otio)</button>
+              <button class="cyan" onclick="openFolder('${escapeAttr(h.paths.bundle_dir)}')">Open Bundle Folder</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label><input type="checkbox" ${tc.enabled ? "checked" : ""} onchange="ACTIVE_HOOK.title_card.enabled = this.checked; renderWorkspace();" /> End Title Card Enabled</label>
+              <input type="text" value="${escapeAttr(tc.title)}" oninput="ACTIVE_HOOK.title_card.title = this.value" placeholder="Main Title" />
+            </div>
+            <div class="field">
+              <label>Subtitle / Brand</label>
+              <input type="text" value="${escapeAttr(tc.subtitle)}" oninput="ACTIVE_HOOK.title_card.subtitle = this.value" placeholder="BIZMARKE — THE BLACK SIGNAL" />
+            </div>
+            <div class="field">
+              <label>Title Style &amp; Accent Hex</label>
+              <div style="display:flex; gap:6px;">
+                <select style="flex:1" onchange="ACTIVE_HOOK.title_card.style = this.value">
+                  <option value="black_signal" ${tc.style === "black_signal" ? "selected" : ""}>Black Signal Overlay</option>
+                  <option value="documentary" ${tc.style === "documentary" ? "selected" : ""}>Documentary Dark Card</option>
+                </select>
+                <input type="text" style="width:90px" value="${escapeAttr(tc.accent_hex || "#BC151D")}" oninput="ACTIVE_HOOK.title_card.accent_hex = this.value" />
+              </div>
+            </div>
+            <div class="field">
+              <label>Timeline Ruler Beat Markers</label>
+              <label style="display:flex; align-items:center; gap:6px; text-transform:none; color:var(--text); margin-top:4px;">
+                <input type="checkbox" ${h.timeline.include_beat_ruler_markers ? "checked" : ""} onchange="ACTIVE_HOOK.timeline.include_beat_ruler_markers = this.checked" />
+                Include Blue HMS beat markers on timeline ruler
+              </label>
+            </div>
+          </div>
+        </div>
+
+        ${shotsHtml}
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Stage 3 — Post-Resolve Mastering (Local FFmpeg + Colab GPU via G:\)</span>
+            <div style="display:flex; gap:8px;">
+              <button onclick="openFolder('${escapeAttr(h.paths.export_dir)}')">Open 03_resolve_export</button>
+              <button onclick="openFolder('${escapeAttr(h.paths.masters_dir)}')">Open 04_masters</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <div class="side-title"><span>Local Fast FFmpeg Finish</span></div>
+              <div class="list-sub" style="margin-bottom:8px;">
+                Detected Resolve Exports in <code>03_resolve_export/</code>:
+                <strong>${live.exports.length ? live.exports.map(e => escapeHtml(e.name)).join(", ") : "None yet — export DNxHR HQ .mov from Resolve here"}</strong>
+              </div>
+              <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
+                <label><input type="checkbox" id="finShorts" checked /> Generate 9:16 Vertical Shorts/Reels</label>
+                <label><input type="checkbox" id="finSquare" /> Generate 1:1 Square Promo</label>
+                <label><input type="checkbox" id="finCopyVideos" checked /> Copy 1080p Master to local Videos folder</label>
+                <div style="display:flex; gap:8px; margin-top:4px;">
+                  <select id="finShortsMode">
+                    <option value="blur_pillar">9:16 Blur-Pillar (No Crop Loss)</option>
+                    <option value="center_crop">9:16 Full-Bleed Center Crop</option>
+                  </select>
+                  <select id="finEncoder">
+                    <option value="libx264">libx264 (CRF 14 Master)</option>
+                    <option value="nvenc">NVIDIA NVENC (Fast GPU)</option>
+                  </select>
+                </div>
+              </div>
+              <button class="primary" onclick="runLocalFinish()" ${live.exports.length ? "" : "disabled"}>Run Local Fast Finish</button>
+            </div>
+
+            <div>
+              <div class="side-title"><span>Google Colab GPU Worker (AI 4K / Whisper SRT / Multi-Format)</span></div>
+              <div class="list-sub">Drop an NVIDIA H.265 (50 Mbps) or DNxHR SQ export in <code>03_resolve_export/</code>, open <code>colab/hook_master_worker.ipynb</code> in Colab (T4/L4 GPU), and paste:</div>
+              <div class="colab-box" id="colabSnippet">${escapeHtml(colabSnippet)}</div>
+              <div style="margin-top:8px; display:flex; gap:8px; align-items:center;">
+                <button class="small cyan" onclick="copyColabSnippet()">Copy Colab Config</button>
+                <span class="list-sub">Finished Masters: <strong>${live.masters.length ? live.masters.map(m => escapeHtml(m.name)).join(", ") : "None yet"}</strong></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderModuleParams(sIdx, modKey, cfg) {
+      const slider = (pKey, label, min, max, step) => {
+        const v = cfg[pKey] ?? min;
+        return `
+          <div class="param-row">
+            <span>${label}</span>
+            <input type="range" min="${min}" max="${max}" step="${step}" value="${v}"
+                   oninput="updateFxParam(${sIdx}, '${modKey}', '${pKey}', this.value, true)" />
+            <span class="param-val" id="val_${sIdx}_${modKey}_${pKey}">${v}</span>
+          </div>
+        `;
+      };
+
+      if (modKey === "film_grade") {
+        return slider("contrast", "Contrast", -0.05, 0.14, 0.01) + slider("saturation", "Sat", 0.5, 1.35, 0.02);
+      }
+      if (modKey === "halation") {
+        return slider("gain", "Gain (<=0.38)", 0.05, 0.38, 0.01) + slider("threshold", "Thresh", 0.65, 0.95, 0.01);
+      }
+      if (modKey === "anamorphic_flare") {
+        const tints = APP_STATE.presets.tints || ["cyan", "crimson", "amber", "bone"];
+        return `
+          <div class="param-row">
+            <span>Tint</span>
+            <select onchange="updateFxParam(${sIdx}, '${modKey}', 'tint', this.value, false)">
+              ${tints.map(t => `<option value="${t}" ${cfg.tint === t ? "selected" : ""}>${t.toUpperCase()}</option>`).join("")}
+            </select>
+          </div>
+          ${slider("gain", "Gain (<=0.38)", 0.05, 0.38, 0.01)}
+          ${slider("x_glow_size", "Streak X", 25, 110, 2)}
+        `;
+      }
+      if (modKey === "volumetric_rays") {
+        return slider("blend", "Blend", 0.05, 0.50, 0.01) + slider("blur_length", "Length", 0.04, 0.25, 0.01);
+      }
+      if (modKey === "beat_shake") {
+        return `
+          <label class="param-row">
+            <span>Ambient Handheld Drift</span>
+            <input type="checkbox" ${cfg.ambient_drift ? "checked" : ""} onchange="ACTIVE_HOOK.shots[${sIdx}].fx_stack.beat_shake.ambient_drift = this.checked" />
+          </label>
+          ${slider("shake_amp", "Shake", 0.003, 0.028, 0.001)}
+          ${slider("zoom_punch", "Punch", 0.0, 0.09, 0.005)}
+          ${slider("blend", "Blend", 0.1, 1.0, 0.05)}
+        `;
+      }
+      if (modKey === "snare_flash") {
+        return `
+          <div class="param-row">
+            <span>Color</span>
+            <select onchange="updateFxParam(${sIdx}, '${modKey}', 'color_hex', this.value, false)">
+              <option value="#D6D0C5" ${(cfg.color_hex || "").toUpperCase() === "#D6D0C5" ? "selected" : ""}>Bone-White (#D6D0C5)</option>
+              <option value="#BC151D" ${(cfg.color_hex || "").toUpperCase() === "#BC151D" ? "selected" : ""}>Blood-Crimson (#BC151D)</option>
+              <option value="#FFFFFF" ${(cfg.color_hex || "").toUpperCase() === "#FFFFFF" ? "selected" : ""}>Pure White (#FFFFFF)</option>
+            </select>
+          </div>
+          ${slider("flash_frames", "Frames", 1, 4, 1)}
+          ${slider("blend", "Opacity", 0.2, 1.0, 0.05)}
+        `;
+      }
+      if (modKey === "strobe_flash") {
+        return slider("intensity", "Intensity", 0.08, 0.50, 0.02) + slider("blend", "Blend", 0.1, 1.0, 0.05);
+      }
+      if (modKey === "impact_blur") {
+        return slider("length", "Blur Len", 0.01, 0.12, 0.005) + slider("blend", "Blend", 0.1, 1.0, 0.05);
+      }
+      if (modKey === "whip_zoom") {
+        return slider("ramp_frames", "Ramp Fr", 8, 30, 1) + slider("zoom_amount", "Zoom", 0.05, 0.30, 0.01);
+      }
+      if (modKey === "film_burn") {
+        return slider("lead_frames", "Lead Fr", 10, 42, 2) + slider("burn_gain", "Burn", 0.3, 1.2, 0.05);
+      }
+      if (modKey === "chromatic_aberration") {
+        return `
+          <label class="param-row">
+            <span>Pulse CA on Hit Frames</span>
+            <input type="checkbox" ${cfg.pulse_on_hits ? "checked" : ""} onchange="ACTIVE_HOOK.shots[${sIdx}].fx_stack.chromatic_aberration.pulse_on_hits = this.checked" />
+          </label>
+          ${slider("blend", "Blend", 0.1, 1.0, 0.02)}
+        `;
+      }
+      if (modKey === "vignette") {
+        return slider("blend", "Blend", 0.1, 1.0, 0.05) + slider("darkness_gain", "Edge Gain", 0.25, 0.85, 0.05);
+      }
+      if (modKey === "film_grain") {
+        return slider("strength", "Strength", 0.01, 0.06, 0.002) + slider("blend", "Blend", 0.1, 0.8, 0.02);
+      }
+      return "";
+    }
+
+    function applyShotPreset(shotIdx, presetKey) {
+      const p = APP_STATE.presets.presets[presetKey];
+      if (!p) return;
+      ACTIVE_HOOK.shots[shotIdx].preset = presetKey;
+      ACTIVE_HOOK.shots[shotIdx].macro_label = `Shot${ACTIVE_HOOK.shots[shotIdx].index}_${presetKey}`;
+      ACTIVE_HOOK.shots[shotIdx].fx_stack = JSON.parse(JSON.stringify(p.stack));
+      renderWorkspace();
+    }
+
+    async function saveActiveHook() {
+      if (!ACTIVE_HOOK) return;
+      try {
+        const res = await api(`/api/hooks/${encodeURIComponent(ACTIVE_HOOK.slug)}/save`, "POST", { hook: ACTIVE_HOOK });
+        ACTIVE_HOOK = res.hook;
+        log(`Saved hook.json for ${ACTIVE_HOOK.slug}.`);
+      } catch (err) {
+        log(`SAVE ERROR: ${err.message}`);
+      }
+    }
+
+    async function buildActiveHook() {
+      if (!ACTIVE_HOOK) return;
+      log(`Building Resolve Free .drfx + enriched .otio for ${ACTIVE_HOOK.slug}...`);
+      try {
+        const res = await api(`/api/hooks/${encodeURIComponent(ACTIVE_HOOK.slug)}/build`, "POST", { hook: ACTIVE_HOOK });
+        ACTIVE_HOOK = res.hook;
+        log(`SUCCESS: .drfx (${res.result.drfx.file_count} macros) -> ${res.result.drfx.drfx_path}`);
+        log(`SUCCESS: .otio (${res.result.otio.video_clips} clips, ${res.result.otio.ruler_markers} markers) -> ${res.result.otio.otio_path}`);
+        await refreshState(ACTIVE_HOOK.slug);
+      } catch (err) {
+        log(`BUILD ERROR: ${err.message}`);
+      }
+    }
+
+    async function buildMasterPack() {
+      log("Compiling one-time reusable 337 West Master FX Library .drfx...");
+      try {
+        const res = await api("/api/build-master-pack", "POST", { pack_name: "337West_Master_FX" });
+        log(`SUCCESS: Master Library (${res.result.file_count} macros) -> ${res.result.drfx_path}`);
+      } catch (err) {
+        log(`MASTER PACK ERROR: ${err.message}`);
+      }
+    }
+
+    async function runLocalFinish() {
+      if (!ACTIVE_HOOK) return;
+      const payload = {
+        make_shorts: document.getElementById("finShorts").checked,
+        make_square: document.getElementById("finSquare").checked,
+        copy_to_videos: document.getElementById("finCopyVideos").checked,
+        shorts_mode: document.getElementById("finShortsMode").value,
+        encoder: document.getElementById("finEncoder").value,
+      };
+      log(`Running local FFmpeg post-Resolve master finish for ${ACTIVE_HOOK.slug}...`);
+      try {
+        const res = await api(`/api/hooks/${encodeURIComponent(ACTIVE_HOOK.slug)}/finish`, "POST", payload);
+        ACTIVE_HOOK = res.hook;
+        const lufs = res.report.loudness.available ? `${res.report.loudness.integrated_lufs} LUFS` : "n/a";
+        log(`MASTERED ${ACTIVE_HOOK.slug} (Loudness: ${lufs}) -> ${Object.values(res.report.outputs).map(o => o.path).join(" | ")}`);
+        await refreshState(ACTIVE_HOOK.slug);
+      } catch (err) {
+        log(`FINISH ERROR: ${err.message}`);
+      }
+    }
+
+    async function openFolder(path) {
+      try {
+        await api("/api/open-path", "POST", { path });
+        log(`Opened folder: ${path}`);
+      } catch (err) {
+        log(`OPEN FOLDER ERROR: ${err.message}`);
+      }
+    }
+
+    function copyColabSnippet() {
+      const txt = document.getElementById("colabSnippet").textContent;
+      navigator.clipboard.writeText(txt).then(() => log("Copied Colab hook config snippet to clipboard."));
+    }
+
+    function openSettings() {
+      document.getElementById("cfgHmsRoot").value = APP_STATE.config.hms_root;
+      document.getElementById("cfgPipelineRoot").value = APP_STATE.config.pipeline_root;
+      document.getElementById("cfgVideosDir").value = APP_STATE.config.local_videos_dir;
+      document.getElementById("settingsModal").classList.add("open");
+    }
+
+    function closeSettings() {
+      document.getElementById("settingsModal").classList.remove("open");
+    }
+
+    async function saveSettings() {
+      try {
+        await api("/api/config", "POST", {
+          hms_root: document.getElementById("cfgHmsRoot").value,
+          pipeline_root: document.getElementById("cfgPipelineRoot").value,
+          local_videos_dir: document.getElementById("cfgVideosDir").value,
+        });
+        closeSettings();
+        log("Updated Studio paths.");
+        await refreshState();
+      } catch (err) {
+        log(`SETTINGS ERROR: ${err.message}`);
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+    function escapeAttr(s) {
+      return escapeHtml(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    refreshState();
+  </script>
+</body>
+</html>

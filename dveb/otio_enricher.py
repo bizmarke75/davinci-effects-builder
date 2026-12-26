@@ -1,0 +1,570 @@
+"""Resolve Free OpenTimelineIO (.otio) enricher, beat-cut slicer, and bundle orchestrator."""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from dveb.atomic_io import read_json, write_json_atomic, write_text_atomic
+from dveb.config import sanitize_slug, win_to_colab_path
+from dveb.drfx_packager import build_hook_drfx
+from dveb.fx_presets import get_preset_marker_color
+from dveb.hms_bridge import map_beats_to_shots
+from dveb.media_tools import build_precut_wav
+
+logger = logging.getLogger(__name__)
+
+
+def _rt(val: float, rate: float = 24.0) -> dict[str, Any]:
+    return {"OTIO_SCHEMA": "RationalTime.1", "rate": float(rate), "value": float(val)}
+
+
+def _tr(start: float, dur: float, rate: float = 24.0) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "TimeRange.1",
+        "start_time": _rt(start, rate),
+        "duration": _rt(dur, rate),
+    }
+
+
+def _marker(
+    name: str,
+    start_frame: float,
+    color: str = "CYAN",
+    comment: str = "",
+    rate: float = 24.0,
+) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "Marker.2",
+        "metadata": {},
+        "name": name,
+        "marked_range": _tr(start_frame, 1.0, rate),
+        "color": color,
+        "comment": comment,
+    }
+
+
+def file_url(path_str: str | Path) -> str:
+    """Convert a Windows/POSIX path into a Resolve-safe percent-encoded `file:///` URL."""
+    posix = str(path_str).replace("\\", "/")
+    if posix.startswith("file:///"):
+        return posix
+    encoded = urllib.parse.quote(posix.lstrip("/"), safe=":/()_-.,")
+    return "file:///" + encoded
+
+
+def _ext_ref(win_path: str, avail_dur: float, rate: float = 24.0) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "ExternalReference.1",
+        "metadata": {},
+        "name": Path(win_path).name,
+        "available_range": _tr(0.0, avail_dur, rate),
+        "available_image_bounds": None,
+        "target_url": file_url(win_path),
+    }
+
+
+def _clip(
+    name: str,
+    win_path: str,
+    start: float,
+    dur: float,
+    avail_dur: float,
+    rate: float = 24.0,
+    markers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "Clip.2",
+        "metadata": {},
+        "name": name,
+        "source_range": _tr(start, dur, rate),
+        "effects": [],
+        "markers": markers or [],
+        "enabled": True,
+        "media_references": {"DEFAULT_MEDIA": _ext_ref(win_path, avail_dur, rate)},
+        "active_media_reference_key": "DEFAULT_MEDIA",
+    }
+
+
+def _gap(dur: float, rate: float = 24.0) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "Gap.1",
+        "metadata": {},
+        "name": "",
+        "source_range": _tr(0.0, dur, rate),
+        "effects": [],
+        "markers": [],
+        "enabled": True,
+    }
+
+
+def _track(name: str, kind: str, children: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "Track.1",
+        "metadata": {},
+        "name": name,
+        "source_range": None,
+        "effects": [],
+        "markers": [],
+        "enabled": True,
+        "children": children,
+        "kind": kind,
+    }
+
+
+def _compute_beat_cut_points(
+    local_beats: list[dict[str, Any]],
+    total_frames: int,
+    every_n_beats: int = 1,
+    min_cut_frames: int = 6,
+) -> list[int]:
+    """Return sorted interior cut frames inside a shot based on HMS beat timestamps."""
+    step = max(1, int(every_n_beats))
+    min_gap = max(2, int(min_cut_frames))
+    selected = [int(b["local_frame"]) for i, b in enumerate(local_beats) if i % step == 0]
+    cuts: list[int] = [0]
+    for frame in sorted(set(selected)):
+        if frame - cuts[-1] >= min_gap and total_frames - frame >= min_gap:
+            cuts.append(frame)
+    cuts.append(total_frames)
+    return cuts
+
+
+def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
+    """Generate and atomically write the Resolve Free enriched `.otio` timeline."""
+    tl_cfg = hook_spec.get("timeline") or {}
+    fps = float(tl_cfg.get("fps", 24.0))
+    sr = float(tl_cfg.get("sample_rate", 48000.0))
+    lead_silence_sec = float(tl_cfg.get("lead_silence_sec", 0.0))
+    include_beat_ruler = bool(tl_cfg.get("include_beat_ruler_markers", True))
+
+    pack_name = sanitize_slug(hook_spec.get("pack_name") or hook_spec.get("slug") or "Hook_Pack")
+    shots = hook_spec.get("shots") or []
+    beats = hook_spec.get("beats") or []
+    map_beats_to_shots(beats, shots, fps=fps)
+
+    v1_clips: list[dict[str, Any]] = []
+    a1_dialogue: list[dict[str, Any]] = []
+    tl_markers: list[dict[str, Any]] = []
+
+    has_kept_dialogue = any(bool(s.get("keep_audio")) for s in shots)
+    cursor_frame = 0
+    beat_cut_summary: list[dict[str, Any]] = []
+
+    for shot in shots:
+        idx = int(shot.get("index", 1))
+        total_frames = max(1, int(round(float(shot.get("frames", 240)))))
+        shot_path = str(shot.get("path") or "")
+        shot_name = str(shot.get("name") or f"Shot {idx}")
+        effect_name = str(shot.get("compiled_effect_name") or f"{idx:02d}_Shot{idx}")
+        color = get_preset_marker_color(str(shot.get("preset") or hook_spec.get("brand_lane") or "PAINLESS"))
+        hits = sorted({int(f) for f in (shot.get("hit_frames") or []) if 0 <= int(f) < total_frames})
+
+        bc = shot.get("beat_cut") or {}
+        if bc.get("enabled") and shot.get("local_beats"):
+            cuts = _compute_beat_cut_points(
+                shot["local_beats"],
+                total_frames,
+                every_n_beats=int(bc.get("every_n_beats", 1)),
+                min_cut_frames=int(bc.get("min_cut_frames", 6)),
+            )
+            num_slices = max(1, len(cuts) - 1)
+            beat_cut_summary.append({"shot_index": idx, "slices": num_slices})
+            for s_idx in range(num_slices):
+                c0 = cuts[s_idx]
+                c1 = cuts[s_idx + 1]
+                c_markers = []
+                if s_idx == 0:
+                    c_markers.append(
+                        _marker(
+                            f"FX (V2 Adj): {effect_name}",
+                            0,
+                            "ORANGE",
+                            f"Pre-sliced on {num_slices} beats — place Effects > {pack_name} > {effect_name} on V2 Adjustment Clip",
+                            fps,
+                        )
+                    )
+                v1_clips.append(
+                    _clip(
+                        f"{shot_name} [Beat {s_idx + 1}/{num_slices}]",
+                        shot_path,
+                        float(c0),
+                        float(c1 - c0),
+                        float(total_frames),
+                        fps,
+                        c_markers,
+                    )
+                )
+            tl_markers.append(
+                _marker(
+                    f"{idx:02d} {shot_name} ({num_slices} Beat Cuts)",
+                    float(cursor_frame),
+                    "ORANGE",
+                    f"Pre-sliced on HMS beats — place Effects > {pack_name} > {effect_name} on V2 Adjustment Clip",
+                    fps,
+                )
+            )
+        else:
+            clip_markers = [
+                _marker(
+                    f"FX: {effect_name}",
+                    0,
+                    color,
+                    f"Apply: Effects > {pack_name} > {effect_name}",
+                    fps,
+                )
+            ]
+            for hf in hits:
+                clip_markers.append(
+                    _marker(
+                        f"HIT f{hf}",
+                        float(hf),
+                        "YELLOW",
+                        f"Baked FX hit anchor @ shot frame {hf} ({hf / fps:.2f}s)",
+                        fps,
+                    )
+                )
+            for custom_m in shot.get("markers") or []:
+                clip_markers.append(
+                    _marker(
+                        str(custom_m.get("name", "Marker")),
+                        float(custom_m.get("frame", 0)),
+                        str(custom_m.get("color", "CYAN")),
+                        str(custom_m.get("comment", "")),
+                        fps,
+                    )
+                )
+            v1_clips.append(
+                _clip(
+                    shot_name,
+                    shot_path,
+                    0.0,
+                    float(total_frames),
+                    float(total_frames),
+                    fps,
+                    clip_markers,
+                )
+            )
+            tl_markers.append(
+                _marker(
+                    f"{idx:02d} {shot_name}",
+                    float(cursor_frame),
+                    color,
+                    f"Drop Effects > {pack_name} > {effect_name}",
+                    fps,
+                )
+            )
+
+        for hf in hits:
+            tl_markers.append(
+                _marker(
+                    f"HIT: Shot{idx} f{hf}",
+                    float(cursor_frame + hf),
+                    "YELLOW",
+                    f"Beat-locked FX hit ({(cursor_frame + hf) / fps:.2f}s)",
+                    fps,
+                )
+            )
+
+        if has_kept_dialogue:
+            if shot.get("keep_audio"):
+                a1_dialogue.append(
+                    _clip(
+                        f"{shot_name} Dialogue",
+                        shot_path,
+                        0.0,
+                        float(total_frames),
+                        float(total_frames),
+                        fps,
+                    )
+                )
+            else:
+                a1_dialogue.append(_gap(float(total_frames), fps))
+
+        cursor_frame += total_frames
+
+    # Optional Blue beat ruler markers from HMS *_thebeats.txt
+    if include_beat_ruler and beats:
+        for b_idx, beat_sec in enumerate(beats, start=1):
+            b_frame = round(float(beat_sec) * fps)
+            if 0 <= b_frame <= cursor_frame + int(round(fps * 10)):
+                tl_markers.append(
+                    _marker(
+                        f"Beat {b_idx}",
+                        float(b_frame),
+                        "BLUE",
+                        f"HMS transient beat @ {beat_sec:.3f}s",
+                        fps,
+                    )
+                )
+
+    # End Title Card marker
+    tc = hook_spec.get("title_card") or {}
+    if tc.get("enabled"):
+        tc_name = str(tc.get("compiled_title_name") or f"{pack_name}_TitleCard")
+        tc_dur = float(tc.get("duration_sec", 4.0))
+        tc_start = int(tc.get("start_frame") if tc.get("start_frame") is not None else cursor_frame)
+        tl_markers.append(
+            _marker(
+                f"TITLE CARD ({tc_dur:.1f}s)",
+                float(tc_start),
+                "MAGENTA",
+                f"Drag Titles > {pack_name} > {tc_name} onto V1/V2",
+                fps,
+            )
+        )
+
+    # Choose master audio track: PreCut WAV if built, otherwise HMS trimmed WAV
+    paths = hook_spec.get("paths") or {}
+    hms_src = hook_spec.get("hms_source") or {}
+    precut_path = Path(paths.get("precut_wav_path") or "")
+    if precut_path.is_file() and tl_cfg.get("precut_slices"):
+        audio_path = str(precut_path)
+        audio_dur_sec = float(hook_spec.get("artifacts", {}).get("precut_wav_duration_sec") or hms_src.get("trimmed_wav_duration_sec") or (cursor_frame / fps))
+        audio_label = f"{pack_name} PreCut WAV"
+    else:
+        audio_path = str(hms_src.get("trimmed_wav") or hms_src.get("audio_input") or "")
+        audio_dur_sec = float(hms_src.get("trimmed_wav_duration_sec") or (cursor_frame / fps))
+        audio_label = Path(audio_path).name if audio_path else "Master Hook WAV"
+
+    music_clips: list[dict[str, Any]] = []
+    if audio_path:
+        if lead_silence_sec > 0 and not (precut_path.is_file() and tl_cfg.get("precut_slices")):
+            music_clips.append(_gap(lead_silence_sec * fps, fps))
+        audio_samples = max(1, int(round(audio_dur_sec * sr)))
+        music_clips.append(_clip(audio_label, audio_path, 0.0, float(audio_samples), float(audio_samples), sr))
+
+    tracks_children: list[dict[str, Any]] = [_track("V1 - Shots", "Video", v1_clips)]
+    if has_kept_dialogue:
+        tracks_children.append(_track("A1 - Kept Shot Dialogue", "Audio", a1_dialogue))
+        if music_clips:
+            tracks_children.append(_track("A2 - Master Hook WAV", "Audio", music_clips))
+    elif music_clips:
+        tracks_children.append(_track("A1 - Master Hook WAV", "Audio", music_clips))
+
+    otio_doc = {
+        "OTIO_SCHEMA": "Timeline.1",
+        "metadata": {
+            "project": hook_spec.get("project_name", pack_name),
+            "slug": hook_spec.get("slug", pack_name),
+            "brand_lane": hook_spec.get("brand_lane", "PAINLESS"),
+            "fps": fps,
+            "resolution": tl_cfg.get("resolution", "1280x720"),
+            "generator": "DaVinci Effects Builder (dveb)",
+        },
+        "name": hook_spec.get("timeline_name") or f"{pack_name}_FX_Timeline",
+        "global_start_time": _rt(0.0, fps),
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "metadata": {},
+            "name": "tracks",
+            "source_range": None,
+            "effects": [],
+            "markers": tl_markers,
+            "enabled": True,
+            "children": tracks_children,
+        },
+    }
+
+    out_otio = Path(paths["otio_path"])
+    write_json_atomic(out_otio, otio_doc)
+    return {
+        "otio_path": str(out_otio),
+        "video_clips": len(v1_clips),
+        "total_video_frames": cursor_frame,
+        "total_video_sec": round(cursor_frame / fps, 3),
+        "ruler_markers": len(tl_markers),
+        "beat_cuts": beat_cut_summary,
+    }
+
+
+def write_run_sheet(hook_spec: dict[str, Any], drfx_info: dict[str, Any], otio_info: dict[str, Any]) -> Path:
+    """Write a clean operator Shot & Effects Run Sheet markdown file into `02_resolve_bundle/`."""
+    paths = hook_spec.get("paths") or {}
+    pack_name = hook_spec.get("pack_name") or hook_spec.get("slug")
+    tl_cfg = hook_spec.get("timeline") or {}
+    fps = float(tl_cfg.get("fps", 24.0))
+    tc = hook_spec.get("title_card") or {}
+
+    lines = [
+        f"# {hook_spec.get('project_name', pack_name)} — Resolve Free Shot & FX Run Sheet",
+        "",
+        f"- **Slug:** `{hook_spec.get('slug')}`",
+        f"- **Brand Lane / Preset:** `{hook_spec.get('brand_lane')}`",
+        f"- **HMS Run ID:** `{hook_spec.get('hms_source', {}).get('run_id') or 'Standalone'}`",
+        f"- **Timeline Standard:** `{tl_cfg.get('resolution', '1280x720')}` @ `{fps:g} fps` (`{otio_info['total_video_sec']}s`)",
+        f"- **FX Bundle (`.drfx`):** `{paths.get('drfx_path')}` ({drfx_info['file_count']} macros)",
+        f"- **Timeline (`.otio`):** `{paths.get('otio_path')}` ({otio_info['video_clips']} V1 clips, {otio_info['ruler_markers']} markers)",
+        f"- **Resolve Export Drop Folder:** `{paths.get('export_dir')}`",
+        f"- **Colab Drive Folder:** `{win_to_colab_path(paths.get('hook_dir', ''))}`",
+        "",
+        "## 1. DaVinci Resolve Free Import (2 Minutes)",
+        "",
+        f"1. Double-click `{Path(paths.get('drfx_path', 'pack.drfx')).name}` to install macros into **Toolbox → Effects → `{pack_name}`** (and **Titles → `{pack_name}`**).",
+        f"2. Open Resolve Free → **Project Settings (`Shift+9`)** → lock Timeline & Playback Frame Rate to **`{fps:g} fps`** BEFORE importing.",
+        f"3. Import timeline (`Ctrl+Shift+I`) → select `{Path(paths.get('otio_path', 'timeline.otio')).name}` (check *Automatically import source clips into media pool*).",
+        "4. Drag each compiled macro onto its matching shot clip below:",
+        "",
+        "## 2. Shot-by-Shot Effects Map",
+        "",
+        "| # | Shot | Duration | Active FX Modules | Hit Frames (Local) | Resolve Macro to Drop |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+
+    for shot in hook_spec.get("shots") or []:
+        idx = int(shot.get("index", 1))
+        frames = int(shot.get("frames", 240))
+        dur = frames / fps
+        stack = shot.get("fx_stack") or {}
+        active = [k for k, v in stack.items() if isinstance(v, dict) and v.get("enabled")]
+        hits = shot.get("hit_frames") or []
+        hit_str = ", ".join(f"f{h}" for h in hits) if hits else "—"
+        macro = shot.get("compiled_effect_name") or f"{idx:02d}_Shot{idx}"
+        mode_note = " *(Drop on V2 Adjustment Clip — beat-sliced)*" if (shot.get("beat_cut") or {}).get("enabled") else ""
+        lines.append(
+            f"| {idx} | {shot.get('name')} | {dur:.2f}s ({frames}f) | `{', '.join(active)}` | {hit_str} | `Effects > {pack_name} > {macro}`{mode_note} |"
+        )
+
+    if tc.get("enabled"):
+        tc_macro = tc.get("compiled_title_name") or f"{pack_name}_TitleCard"
+        lines.extend(
+            [
+                "",
+                "## 3. End Title Card",
+                "",
+                f"- Drag **`Titles > {pack_name} > {tc_macro}`** at frame `{tc.get('start_frame', otio_info['total_video_frames'])}` (`{float(tc.get('duration_sec', 4.0)):.1f}s`).",
+                "- Use Resolve's native corner fade handles for smooth fade-in/fade-out.",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 4. Recommended Deliver Settings & Post-Resolve Mastering",
+            "",
+            f"- **For Local Fast Finish (Recommended for 1080p):** Export **QuickTime → DNxHR → DNxHR HQ** into `{paths.get('export_dir')}`, then run `dveb finish {hook_spec.get('slug')} --shorts` (or click **Run Local Fast Finish** in the Web Studio UI).",
+            f"- **For Colab GPU AI Upscale / Multi-Format / Whisper Captions:** Export **MP4 → NVIDIA H.265 @ 45,000–55,000 Kb/s** (fast Drive sync) or **DNxHR SQ** into `{paths.get('export_dir')}`, then run `colab/hook_master_worker.ipynb` with `HOOK_SLUG = \"{hook_spec.get('slug')}\"`.",
+            "",
+        ]
+    )
+
+    out_md = Path(paths["run_sheet_path"])
+    return write_text_atomic(out_md, "\n".join(lines))
+
+
+def build_hook_bundle(hook_json_path: str | Path) -> dict[str, Any]:
+    """Build the complete Resolve Free bundle (optional PreCut WAV + .drfx + .otio + Run Sheet)."""
+    hpath = Path(hook_json_path)
+    spec = read_json(hpath)
+    tl_cfg = spec.get("timeline") or {}
+    paths = spec.get("paths") or {}
+    artifacts = dict(spec.get("artifacts") or {})
+
+    # Optional multi-section PreCut WAV (e.g., documentary/trailer J-cuts)
+    precut_slices = tl_cfg.get("precut_slices") or []
+    if precut_slices:
+        src_wav = spec.get("hms_source", {}).get("audio_input") or spec.get("hms_source", {}).get("trimmed_wav")
+        if src_wav and Path(src_wav).is_file():
+            wav_res = build_precut_wav(
+                source_wav=src_wav,
+                out_wav=paths["precut_wav_path"],
+                slices=precut_slices,
+                lead_silence_sec=float(tl_cfg.get("lead_silence_sec", 0.0)),
+                sample_rate=int(tl_cfg.get("sample_rate", 44100)),
+                preview_mp3=Path(paths["bundle_dir"]) / f"{spec['slug']}_PreCut_Preview.mp3",
+            )
+            artifacts["precut_wav"] = wav_res["output_wav"]
+            artifacts["precut_wav_duration_sec"] = wav_res["duration_sec"]
+            spec["artifacts"] = artifacts
+
+    drfx_info = build_hook_drfx(spec)
+    otio_info = build_enriched_otio(spec)
+    run_sheet_path = write_run_sheet(spec, drfx_info, otio_info)
+
+    artifacts.update(
+        {
+            "drfx": drfx_info,
+            "otio": otio_info,
+            "run_sheet": str(run_sheet_path),
+            "built_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    spec["artifacts"] = artifacts
+    spec["status"] = "bundle_built"
+    spec["updated_at"] = datetime.now(timezone.utc).isoformat()
+    write_json_atomic(hpath, spec)
+
+    return {
+        "slug": spec["slug"],
+        "hook_json": str(hpath),
+        "drfx": drfx_info,
+        "otio": otio_info,
+        "run_sheet": str(run_sheet_path),
+    }
+
+
+def run_selftest() -> bool:
+    """Run isolated self-tests for enriched OTIO generation, beat-cut slicing, and full bundle build."""
+    try:
+        from dveb.hms_bridge import import_folder_to_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            renders = root / "renders"
+            renders.mkdir()
+            (renders / "shot1.mp4").write_bytes(b"v1")
+            (renders / "shot2.mp4").write_bytes(b"v2")
+            wav = renders / "track_trimmed.wav"
+            wav.write_bytes(b"RIFFdemo")
+            beats_file = renders / "track_thebeats.txt"
+            beats_file.write_text(
+                "\n".join(f"{t:.3f}" for t in [0.5, 1.5, 2.5, 4.0, 6.0, 8.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0]) + "\n",
+                encoding="utf-8",
+            )
+
+            pipeline = root / "Pipeline"
+            spec = import_folder_to_hook(
+                renders_dir=renders,
+                wav_path=wav,
+                slug="otio_test",
+                pipeline_root=pipeline,
+                preset="PAINLESS",
+                beats_file=beats_file,
+                probe_media_files=False,
+                create_dirs=True,
+            )
+            # Enable beat-cut slicing on shot 2
+            spec["shots"][1]["beat_cut"] = {"enabled": True, "every_n_beats": 1, "min_cut_frames": 6}
+            hpath = Path(spec["paths"]["hook_json"])
+            write_json_atomic(hpath, spec)
+
+            res = build_hook_bundle(hpath)
+            otio_doc = read_json(res["otio"]["otio_path"])
+            assert otio_doc["OTIO_SCHEMA"] == "Timeline.1"
+            v1_clips = otio_doc["tracks"]["children"][0]["children"]
+            # Shot 1 (1 clip) + Shot 2 beat-sliced (> 3 clips)
+            assert len(v1_clips) > 4
+            assert Path(res["drfx"]["drfx_path"]).is_file()
+            assert Path(res["run_sheet"]).is_file()
+
+        print("[SELFTEST] dveb.otio_enricher: PASS")
+        return True
+    except Exception as exc:
+        logger.exception("dveb.otio_enricher selftest failed: %s", exc)
+        print(f"[SELFTEST] dveb.otio_enricher: FAIL ({exc})")
+        return False
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="dveb OTIO enricher and bundle builder")
+    parser.add_argument("--selftest", action="store_true", help="Run localized module self-tests")
+    args = parser.parse_args()
+    if args.selftest:
+        sys.exit(0 if run_selftest() else 1)

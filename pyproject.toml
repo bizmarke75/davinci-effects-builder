@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "davinci-effects-builder"
+version = "0.1.0"
+description = "Unified DaVinci Resolve Free Fusion FX compiler, HMS bridge, OTIO enricher, and Local/Colab mastering suite."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+dveb = "dveb.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dveb*"]
