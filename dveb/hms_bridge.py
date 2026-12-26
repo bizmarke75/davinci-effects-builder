@@ -301,6 +301,8 @@ def import_hms_run_to_hook(
                 "path": str(shot_path),
                 "media_online": online,
                 "frames": frames,
+                "source_frames": frames,
+                "source_start_frame": 0,
                 "fps": detected_fps,
                 "width": width,
                 "height": height,
@@ -309,6 +311,7 @@ def import_hms_run_to_hook(
                 "fx_stack": get_preset_stack(preset_key),
                 "hit_frames": [],
                 "beat_cut": {"enabled": False, "every_n_beats": 1, "min_cut_frames": 6},
+                "transition_in": {"type": "none", "frames": 0},
                 "markers": [],
             }
         )
@@ -459,6 +462,8 @@ def import_folder_to_hook(
                 "path": str(sp),
                 "media_online": bool(meta.get("exists")),
                 "frames": frames,
+                "source_frames": frames,
+                "source_start_frame": 0,
                 "fps": detected_fps,
                 "width": width,
                 "height": height,
@@ -467,6 +472,7 @@ def import_folder_to_hook(
                 "fx_stack": get_preset_stack(preset_key),
                 "hit_frames": [],
                 "beat_cut": {"enabled": False, "every_n_beats": 1, "min_cut_frames": 6},
+                "transition_in": {"type": "none", "frames": 0},
                 "markers": [],
             }
         )

@@ -497,6 +497,13 @@
       if (valEl) valEl.textContent = isNum ? parseFloat(val).toFixed(3).replace(/0+$/,"").replace(/\.$/,"") : val;
     }
 
+    function updateShotTransition(shotIdx, val) {
+      const frames = parseInt(val, 10) || 0;
+      ACTIVE_HOOK.shots[shotIdx].transition_in = frames > 0
+        ? { type: "SMPTE_Dissolve", frames }
+        : { type: "none", frames: 0 };
+    }
+
     function toggleBeatCut(shotIdx, enabled) {
       ACTIVE_HOOK.shots[shotIdx].beat_cut = ACTIVE_HOOK.shots[shotIdx].beat_cut || { enabled: false, every_n_beats: 1, min_cut_frames: 6 };
       ACTIVE_HOOK.shots[shotIdx].beat_cut.enabled = enabled;
@@ -546,6 +553,8 @@
         }).join("");
 
         const bc = s.beat_cut || { enabled: false, every_n_beats: 1, min_cut_frames: 6 };
+        const trIn = s.transition_in || { type: "none", frames: 0 };
+        const trVal = trIn.type === "SMPTE_Dissolve" ? (trIn.frames || 0) : 0;
         return `
           <div class="card">
             <div class="card-head">
@@ -555,6 +564,14 @@
                 <span class="pill ${s.media_online ? "live" : "warn"}">${s.media_online ? "MEDIA ONLINE" : "PATH OFFLINE"}</span>
               </div>
               <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                ${sIdx > 0 ? `
+                  <select title="OTIO Transition In" onchange="updateShotTransition(${sIdx}, this.value)">
+                    <option value="0" ${trVal === 0 ? "selected" : ""}>In: Hard Cut</option>
+                    <option value="4" ${trVal === 4 ? "selected" : ""}>In: Cross Dissolve (4f)</option>
+                    <option value="8" ${trVal === 8 ? "selected" : ""}>In: Cross Dissolve (8f)</option>
+                    <option value="12" ${trVal === 12 ? "selected" : ""}>In: Cross Dissolve (12f)</option>
+                  </select>
+                ` : ""}
                 <label style="display:flex; align-items:center; gap:5px; font-size:12px;">
                   <input type="checkbox" ${bc.enabled ? "checked" : ""} onchange="toggleBeatCut(${sIdx}, this.checked)" />
                   Beat-Cut Slicer (V2 Adj)

@@ -405,6 +405,53 @@ class TestDvebPipeline(unittest.TestCase):
             self.assertEqual(fin["outputs"]["shorts_9x16"]["probe"]["width"], 1080)
             self.assertEqual(fin["outputs"]["shorts_9x16"]["probe"]["height"], 1920)
 
+    def test_otio_native_smpte_dissolve_transitions_and_handles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            renders = root / "renders"
+            renders.mkdir()
+            (renders / "shot1.mp4").write_bytes(b"v1")
+            (renders / "shot2.mp4").write_bytes(b"v2")
+            wav = renders / "track.wav"
+            wav.write_bytes(b"RIFFdemo")
+
+            from dveb.hms_bridge import import_folder_to_hook
+
+            spec = import_folder_to_hook(
+                renders_dir=renders,
+                wav_path=wav,
+                slug="dissolve_test",
+                pipeline_root=root / "Pipeline",
+                preset="PAINLESS",
+                probe_media_files=False,
+                create_dirs=True,
+            )
+            # Shot 1: 192 avail, 186 timeline -> 6f tail handle; Shot 2: 96 avail -> needs 4f head handle auto-carved
+            spec["shots"][0]["frames"] = 186
+            spec["shots"][0]["source_frames"] = 192
+            spec["shots"][1]["frames"] = 96
+            spec["shots"][1]["source_frames"] = 96
+            spec["shots"][1]["transition_in"] = {"type": "SMPTE_Dissolve", "frames": 8}
+            hpath = Path(spec["paths"]["hook_json"])
+            write_json_atomic(hpath, spec)
+
+            bundle = build_hook_bundle(hpath)
+            self.assertEqual(bundle["otio"]["transitions_added"], 1)
+            otio = read_json(bundle["otio"]["otio_path"])
+            v1_children = otio["tracks"]["children"][0]["children"]
+            self.assertEqual([c["OTIO_SCHEMA"] for c in v1_children], ["Clip.2", "Transition.1", "Clip.2"])
+            tr = v1_children[1]
+            self.assertEqual(tr["transition_type"], "SMPTE_Dissolve")
+            self.assertEqual(tr["in_offset"]["value"], 4.0)
+            self.assertEqual(tr["out_offset"]["value"], 4.0)
+            # Verify incoming clip has >= 4f head handle and does not exceed available duration
+            c2 = v1_children[2]
+            c2_start = c2["source_range"]["start_time"]["value"]
+            c2_dur = c2["source_range"]["duration"]["value"]
+            c2_avail = c2["media_references"]["DEFAULT_MEDIA"]["available_range"]["duration"]["value"]
+            self.assertGreaterEqual(c2_start, 4.0)
+            self.assertLessEqual(c2_start + c2_dur, c2_avail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

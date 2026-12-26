@@ -103,6 +103,23 @@ def _gap(dur: float, rate: float = 24.0) -> dict[str, Any]:
     }
 
 
+def _transition(
+    name: str,
+    in_offset: float,
+    out_offset: float,
+    transition_type: str = "SMPTE_Dissolve",
+    rate: float = 24.0,
+) -> dict[str, Any]:
+    return {
+        "OTIO_SCHEMA": "Transition.1",
+        "metadata": {},
+        "name": name,
+        "transition_type": transition_type,
+        "in_offset": _rt(in_offset, rate),
+        "out_offset": _rt(out_offset, rate),
+    }
+
+
 def _track(name: str, kind: str, children: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "OTIO_SCHEMA": "Track.1",
@@ -155,15 +172,59 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
     has_kept_dialogue = any(bool(s.get("keep_audio")) for s in shots)
     cursor_frame = 0
     beat_cut_summary: list[dict[str, Any]] = []
+    transitions_added = 0
 
-    for shot in shots:
-        idx = int(shot.get("index", 1))
+    for shot_pos, shot in enumerate(shots):
+        idx = int(shot.get("index", shot_pos + 1))
         total_frames = max(1, int(round(float(shot.get("frames", 240)))))
+        avail_frames = max(total_frames, int(round(float(shot.get("source_frames") or total_frames))))
+        src_start = max(0, int(round(float(shot.get("source_start_frame", 0)))))
         shot_path = str(shot.get("path") or "")
         shot_name = str(shot.get("name") or f"Shot {idx}")
         effect_name = str(shot.get("compiled_effect_name") or f"{idx:02d}_Shot{idx}")
         color = get_preset_marker_color(str(shot.get("preset") or hook_spec.get("brand_lane") or "PAINLESS"))
         hits = sorted({int(f) for f in (shot.get("hit_frames") or []) if 0 <= int(f) < total_frames})
+
+        # Optional native OTIO Transition.1 (SMPTE_Dissolve) entering this shot from previous V1 clip
+        tr_cfg = shot.get("transition_in") or {}
+        tr_type = str(tr_cfg.get("type") or "none")
+        tr_frames = int(tr_cfg.get("frames") or 0)
+        if shot_pos > 0 and tr_type == "SMPTE_Dissolve" and tr_frames >= 2 and v1_clips:
+            in_off = max(1, tr_frames // 2)
+            out_off = max(1, tr_frames - in_off)
+
+            # Ensure outgoing (previous) V1 clip has >= out_off tail handle frames
+            prev_clip = v1_clips[-1]
+            if prev_clip.get("OTIO_SCHEMA") == "Clip.2":
+                p_start = float(prev_clip["source_range"]["start_time"]["value"])
+                p_dur = float(prev_clip["source_range"]["duration"]["value"])
+                p_avail = float(prev_clip["media_references"]["DEFAULT_MEDIA"]["available_range"]["duration"]["value"])
+                tail_handle = p_avail - (p_start + p_dur)
+                if tail_handle < out_off and p_dur > (out_off - tail_handle + 4):
+                    shrink = out_off - tail_handle
+                    prev_clip["source_range"]["duration"]["value"] = float(p_dur - shrink)
+                    cursor_frame = max(0, int(round(cursor_frame - shrink)))
+
+            # Ensure incoming clip has >= in_off head handle frames without exceeding avail_frames
+            if src_start < in_off and total_frames > in_off + 4:
+                head_need = in_off - src_start
+                src_start = in_off
+                if src_start + total_frames > avail_frames:
+                    total_frames = max(4, avail_frames - src_start)
+
+            v1_clips.append(
+                _transition(
+                    name=f"Cross Dissolve ({in_off + out_off}f)",
+                    in_offset=float(in_off),
+                    out_offset=float(out_off),
+                    transition_type="SMPTE_Dissolve",
+                    rate=fps,
+                )
+            )
+            transitions_added += 1
+
+        if src_start + total_frames > avail_frames:
+            avail_frames = src_start + total_frames
 
         bc = shot.get("beat_cut") or {}
         if bc.get("enabled") and shot.get("local_beats"):
@@ -193,9 +254,9 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
                     _clip(
                         f"{shot_name} [Beat {s_idx + 1}/{num_slices}]",
                         shot_path,
-                        float(c0),
+                        float(src_start + c0),
                         float(c1 - c0),
-                        float(total_frames),
+                        float(avail_frames),
                         fps,
                         c_markers,
                     )
@@ -213,7 +274,7 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
             clip_markers = [
                 _marker(
                     f"FX: {effect_name}",
-                    0,
+                    float(src_start),
                     color,
                     f"Apply: Effects > {pack_name} > {effect_name}",
                     fps,
@@ -223,7 +284,7 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
                 clip_markers.append(
                     _marker(
                         f"HIT f{hf}",
-                        float(hf),
+                        float(src_start + hf),
                         "YELLOW",
                         f"Baked FX hit anchor @ shot frame {hf} ({hf / fps:.2f}s)",
                         fps,
@@ -233,7 +294,7 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
                 clip_markers.append(
                     _marker(
                         str(custom_m.get("name", "Marker")),
-                        float(custom_m.get("frame", 0)),
+                        float(src_start + float(custom_m.get("frame", 0))),
                         str(custom_m.get("color", "CYAN")),
                         str(custom_m.get("comment", "")),
                         fps,
@@ -243,9 +304,9 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
                 _clip(
                     shot_name,
                     shot_path,
-                    0.0,
+                    float(src_start),
                     float(total_frames),
-                    float(total_frames),
+                    float(avail_frames),
                     fps,
                     clip_markers,
                 )
@@ -407,7 +468,8 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
     write_json_atomic(out_otio, otio_doc)
     return {
         "otio_path": str(out_otio),
-        "video_clips": len(v1_clips),
+        "video_clips": sum(1 for item in v1_clips if item.get("OTIO_SCHEMA") == "Clip.2"),
+        "transitions_added": transitions_added,
         "total_video_frames": cursor_frame,
         "total_video_sec": round(cursor_frame / fps, 3),
         "ruler_markers": len(tl_markers),
@@ -440,7 +502,7 @@ def write_run_sheet(
         f"- **HMS Run ID:** `{hook_spec.get('hms_source', {}).get('run_id') or 'Standalone'}`",
         f"- **Timeline Standard:** `{tl_cfg.get('resolution', '1280x720')}` @ `{fps:g} fps` (`{otio_info['total_video_sec']}s`)",
         f"- **FX Bundle (`.drfx`):** `{paths.get('drfx_path')}` ({drfx_info['file_count']} macros)",
-        f"- **Timeline (`.otio`):** `{paths.get('otio_path')}` ({otio_info['video_clips']} V1 clips, {otio_info['ruler_markers']} markers)",
+        f"- **Timeline (`.otio`):** `{paths.get('otio_path')}` ({otio_info['video_clips']} V1 clips, {otio_info.get('transitions_added', 0)} baked dissolves, {otio_info['ruler_markers']} markers)",
         f"- **Resolve Export Drop Folder:** `{paths.get('export_dir')}`",
         f"- **Colab Drive Folder:** `{win_to_colab_path(paths.get('hook_dir', ''))}`",
         "",
