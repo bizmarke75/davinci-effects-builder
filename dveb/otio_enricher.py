@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from dveb.atomic_io import read_json, write_json_atomic, write_text_atomic
+from dveb.brand_assets import audit_brand_compliance, default_brand_config, resolve_emblem_path
 from dveb.config import sanitize_slug, win_to_colab_path
 from dveb.drfx_packager import build_hook_drfx
 from dveb.fx_presets import get_preset_marker_color
@@ -339,6 +340,38 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
         music_clips.append(_clip(audio_label, audio_path, 0.0, float(audio_samples), float(audio_samples), sr))
 
     tracks_children: list[dict[str, Any]] = [_track("V1 - Shots", "Video", v1_clips)]
+
+    # Optional V2 Brand Direction B Emblem End Sting track (strictly independent from text wordmarks)
+    brand_cfg = {**default_brand_config(), **(hook_spec.get("brand") or {})}
+    emblem_path = resolve_emblem_path(hook_spec)
+    emblem_sting_added = False
+    if brand_cfg.get("end_sting_enabled", True) and emblem_path is not None:
+        sting_start = int(tc.get("start_frame") if tc.get("start_frame") is not None else cursor_frame)
+        sting_frames = max(24, int(round(float(brand_cfg.get("end_sting_duration_sec", 4.0)) * fps)))
+        v2_children: list[dict[str, Any]] = []
+        if sting_start > 0:
+            v2_children.append(_gap(float(sting_start), fps))
+        sting_marker = _marker(
+            "Direction B Emblem Sting",
+            0.0,
+            "MAGENTA",
+            "Scale ~60% in Resolve Inspector above Track Title — keep strictly independent from BIZMARKE wordmark",
+            fps,
+        )
+        v2_children.append(
+            _clip(
+                f"Direction B Emblem ({emblem_path.name})",
+                str(emblem_path),
+                0.0,
+                float(sting_frames),
+                float(sting_frames),
+                fps,
+                [sting_marker],
+            )
+        )
+        tracks_children.append(_track("V2 - Brand Emblem Sting", "Video", v2_children))
+        emblem_sting_added = True
+
     if has_kept_dialogue:
         tracks_children.append(_track("A1 - Kept Shot Dialogue", "Audio", a1_dialogue))
         if music_clips:
@@ -379,16 +412,25 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
         "total_video_sec": round(cursor_frame / fps, 3),
         "ruler_markers": len(tl_markers),
         "beat_cuts": beat_cut_summary,
+        "emblem_sting_added": emblem_sting_added,
+        "emblem_path": str(emblem_path) if emblem_path else "",
     }
 
 
-def write_run_sheet(hook_spec: dict[str, Any], drfx_info: dict[str, Any], otio_info: dict[str, Any]) -> Path:
+def write_run_sheet(
+    hook_spec: dict[str, Any],
+    drfx_info: dict[str, Any],
+    otio_info: dict[str, Any],
+    brand_audit: dict[str, Any] | None = None,
+) -> Path:
     """Write a clean operator Shot & Effects Run Sheet markdown file into `02_resolve_bundle/`."""
     paths = hook_spec.get("paths") or {}
     pack_name = hook_spec.get("pack_name") or hook_spec.get("slug")
     tl_cfg = hook_spec.get("timeline") or {}
     fps = float(tl_cfg.get("fps", 24.0))
     tc = hook_spec.get("title_card") or {}
+    brand_cfg = {**default_brand_config(), **(hook_spec.get("brand") or {})}
+    audit = brand_audit or audit_brand_compliance(hook_spec)
 
     lines = [
         f"# {hook_spec.get('project_name', pack_name)} — Resolve Free Shot & FX Run Sheet",
@@ -434,19 +476,43 @@ def write_run_sheet(hook_spec: dict[str, Any], drfx_info: dict[str, Any], otio_i
         lines.extend(
             [
                 "",
-                "## 3. End Title Card",
+                "## 3. End Title Card & Direction B Brand Sting",
                 "",
                 f"- Drag **`Titles > {pack_name} > {tc_macro}`** at frame `{tc.get('start_frame', otio_info['total_video_frames'])}` (`{float(tc.get('duration_sec', 4.0)):.1f}s`).",
                 "- Use Resolve's native corner fade handles for smooth fade-in/fade-out.",
             ]
         )
+        if otio_info.get("emblem_sting_added"):
+            lines.append(
+                f"- **Direction B Emblem Sting (`V2`):** Auto-placed `{Path(otio_info['emblem_path']).name}` on `V2` — scale ~60% in dark negative space above the title (never fuse emblem into wordmarks)."
+            )
+        else:
+            lines.append(
+                "- **Direction B Emblem Sting:** Drop `bizmarke_direction_b_emblem.png` into `G:\\My Drive\\DaVinci_Hook_Pipeline\\Brand_Assets\\` and rebuild to auto-place the standalone emblem clip on `V2`."
+            )
 
     lines.extend(
         [
             "",
-            "## 4. Recommended Deliver Settings & Post-Resolve Mastering",
+            "## 4. BIZMARKE — THE BLACK SIGNAL Brand Compliance & Provenance",
             "",
-            f"- **For Local Fast Finish (Recommended for 1080p):** Export **QuickTime → DNxHR → DNxHR HQ** into `{paths.get('export_dir')}`, then run `dveb finish {hook_spec.get('slug')} --shorts` (or click **Run Local Fast Finish** in the Web Studio UI).",
+            f"- **Brand Audit Status:** `{'PASS' if audit.get('ok') else 'WARNING'}` (Lane: `{audit.get('brand_lane')}` | Crimson-active shot ratio: `{int(float(audit.get('crimson_ratio', 0.0)) * 100)}%`)",
+            f"- **337 West Catalog / Suno Track ID:** `{brand_cfg.get('catalog_track_id') or 'Not linked yet'}`",
+            f"- **Cover Art (1:1):** `{brand_cfg.get('cover_art_path') or 'Not linked yet'}`",
+            f"- **Corner Watermark:** `{'Enabled' if brand_cfg.get('watermark_enabled') else 'Disabled'}` (Opacity `{brand_cfg.get('watermark_opacity', 0.18)}`)",
+        ]
+    )
+    for w in audit.get("warnings") or []:
+        lines.append(f"- **WARNING:** {w}")
+    for info in audit.get("infos") or []:
+        lines.append(f"- **Note:** {info}")
+
+    lines.extend(
+        [
+            "",
+            "## 5. Recommended Deliver Settings & Post-Resolve Mastering",
+            "",
+            f"- **For Local Fast Finish (Recommended for 1080p):** Export **QuickTime → DNxHR → DNxHR HQ** into `{paths.get('export_dir')}`, then run `dveb finish {hook_spec.get('slug')} --shorts --shorts-mode bizmarke_branded` (or click **Run Local Fast Finish** in the Web Studio UI).",
             f"- **For Colab GPU AI Upscale / Multi-Format / Whisper Captions:** Export **MP4 → NVIDIA H.265 @ 45,000–55,000 Kb/s** (fast Drive sync) or **DNxHR SQ** into `{paths.get('export_dir')}`, then run `colab/hook_master_worker.ipynb` with `HOOK_SLUG = \"{hook_spec.get('slug')}\"`.",
             "",
         ]
@@ -481,14 +547,16 @@ def build_hook_bundle(hook_json_path: str | Path) -> dict[str, Any]:
             artifacts["precut_wav_duration_sec"] = wav_res["duration_sec"]
             spec["artifacts"] = artifacts
 
+    brand_audit = audit_brand_compliance(spec)
     drfx_info = build_hook_drfx(spec)
     otio_info = build_enriched_otio(spec)
-    run_sheet_path = write_run_sheet(spec, drfx_info, otio_info)
+    run_sheet_path = write_run_sheet(spec, drfx_info, otio_info, brand_audit=brand_audit)
 
     artifacts.update(
         {
             "drfx": drfx_info,
             "otio": otio_info,
+            "brand_audit": brand_audit,
             "run_sheet": str(run_sheet_path),
             "built_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -503,6 +571,7 @@ def build_hook_bundle(hook_json_path: str | Path) -> dict[str, Any]:
         "hook_json": str(hpath),
         "drfx": drfx_info,
         "otio": otio_info,
+        "brand_audit": brand_audit,
         "run_sheet": str(run_sheet_path),
     }
 

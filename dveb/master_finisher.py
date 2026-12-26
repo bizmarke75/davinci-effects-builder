@@ -13,6 +13,17 @@ from pathlib import Path
 from typing import Any
 
 from dveb.atomic_io import commit_temp_file, read_json, write_json_atomic
+from dveb.brand_assets import (
+    BRAND_NAME,
+    BRAND_TAGLINE,
+    BRAND_UNIVERSE,
+    default_brand_config,
+    ffmpeg_escape_drawtext,
+    ffmpeg_escape_font_path,
+    find_industrial_font_path,
+    resolve_emblem_path,
+    resolve_watermark_path,
+)
 from dveb.config import sanitize_slug
 from dveb.media_tools import probe_media
 
@@ -97,30 +108,68 @@ def render_1080p_master(
     preset: str = "slow",
     audio_bitrate: str = "320k",
     encoder: str = "libx264",
+    watermark_png: Path | None = None,
+    watermark_opacity: float = 0.18,
+    watermark_scale_pct: float = 0.085,
 ) -> Path:
-    """Transcode a Resolve master export to crisp Lanczos+unsharp 1080p H.264 + 320k AAC."""
+    """Transcode a Resolve master export to crisp 1080p H.264 + 320k AAC with optional Direction B watermark."""
     w, h = (int(x) for x in resolution.lower().split("x"))
     vf_parts = [f"scale={w}:{h}:flags=lanczos"]
     if unsharp and unsharp.lower() != "none":
         vf_parts.append(f"unsharp={unsharp}")
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(src_path),
-        "-vf",
-        ",".join(vf_parts),
-        *_video_codec_args(encoder, crf, preset),
-        "-movflags",
-        "+faststart",
-        "-c:a",
-        "aac",
-        "-b:a",
-        audio_bitrate,
-        "__OUT__",
-    ]
+
+    use_wm = watermark_png is not None and Path(watermark_png).is_file() and Path(watermark_png).stat().st_size > 0
+    if use_wm:
+        wm_h = max(36, min(220, int(round(h * max(0.04, min(0.20, float(watermark_scale_pct)))))))
+        wm_alpha = max(0.05, min(0.65, float(watermark_opacity)))
+        fc = (
+            f"[0:v]{','.join(vf_parts)}[base];"
+            f"[1:v]scale=-1:{wm_h}:flags=lanczos,format=rgba,colorchannelmixer=aa={wm_alpha:.3f}[wm];"
+            "[base][wm]overlay=W-w-36:H-h-36[vout]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(src_path),
+            "-i",
+            str(watermark_png),
+            "-filter_complex",
+            fc,
+            "-map",
+            "[vout]",
+            "-map",
+            "0:a?",
+            *_video_codec_args(encoder, crf, preset),
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "__OUT__",
+        ]
+    else:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(src_path),
+            "-vf",
+            ",".join(vf_parts),
+            *_video_codec_args(encoder, crf, preset),
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "__OUT__",
+        ]
     return _run_ffmpeg_atomic(cmd, out_path)
 
 
@@ -132,9 +181,86 @@ def render_vertical_shorts(
     preset: str = "slow",
     audio_bitrate: str = "320k",
     encoder: str = "libx264",
+    brand_title: str = "",
+    artist_wordmark: str = BRAND_NAME,
+    universe_subtitle: str = BRAND_UNIVERSE,
+    tagline: str = BRAND_TAGLINE,
+    emblem_png: Path | None = None,
 ) -> Path:
-    """Render a 1080x1920 9:16 Shorts/Reels/TikTok hook master from a 16:9 master."""
-    if (mode or "blur_pillar").lower() == "center_crop":
+    """Render a 1080x1920 9:16 Shorts/Reels/TikTok hook master (`blur_pillar`, `center_crop`, or `bizmarke_branded`)."""
+    norm_mode = (mode or "blur_pillar").lower()
+    if norm_mode == "bizmarke_branded":
+        font_path = find_industrial_font_path()
+        font_opt = f"fontfile='{ffmpeg_escape_font_path(font_path)}':" if font_path else ""
+        t_artist = ffmpeg_escape_drawtext(artist_wordmark or BRAND_NAME)
+        t_univ = ffmpeg_escape_drawtext(universe_subtitle or BRAND_UNIVERSE)
+        t_title = ffmpeg_escape_drawtext((brand_title or "THE BLACK SIGNAL").upper())
+        t_tag = ffmpeg_escape_drawtext(tagline or BRAND_TAGLINE)
+
+        has_emblem = emblem_png is not None and Path(emblem_png).is_file() and Path(emblem_png).stat().st_size > 0
+        # 70/20/10 BIZMARKE 9:16 frame: #080808 foundation, centered uncropped 16:9 (1080x608), #BC151D 4px rules
+        if has_emblem:
+            fc = (
+                "color=c=0x080808:s=1080x1920:r=24[canvas];"
+                "[0:v]scale=1080:608:force_original_aspect_ratio=decrease:flags=lanczos,"
+                "pad=1080:608:(ow-iw)/2:(oh-ih)/2:color=0x000000,unsharp=5:5:0.40:3:3:0.0[fg];"
+                "[1:v]scale=-1:168:flags=lanczos,format=rgba[emb];"
+                "[canvas][fg]overlay=0:656:shortest=1[s1];"
+                "[s1][emb]overlay=(W-w)/2:118[s2];"
+                "[s2]"
+                "drawbox=x=0:y=652:w=1080:h=4:color=0xBC151D:t=fill,"
+                "drawbox=x=0:y=1264:w=1080:h=4:color=0xBC151D:t=fill,"
+                f"drawtext={font_opt}text='{t_artist}':fontcolor=0xD6D0C5:fontsize=72:x=(w-text_w)/2:y=328,"
+                f"drawtext={font_opt}text='{t_univ}':fontcolor=0xD6D0C5:fontsize=30:x=(w-text_w)/2:y=416,"
+                f"drawtext={font_opt}text='{t_title}':fontcolor=0xD6D0C5:fontsize=56:x=(w-text_w)/2:y=1390,"
+                "drawbox=x=390:y=1470:w=300:h=3:color=0xBC151D:t=fill,"
+                f"drawtext={font_opt}text='{t_tag}':fontcolor=0x8A867E:fontsize=24:x=(w-text_w)/2:y=1500"
+                "[vout]"
+            )
+            inputs = ["-i", str(src_path), "-i", str(emblem_png)]
+        else:
+            fc = (
+                "color=c=0x080808:s=1080x1920:r=24[canvas];"
+                "[0:v]scale=1080:608:force_original_aspect_ratio=decrease:flags=lanczos,"
+                "pad=1080:608:(ow-iw)/2:(oh-ih)/2:color=0x000000,unsharp=5:5:0.40:3:3:0.0[fg];"
+                "[canvas][fg]overlay=0:656:shortest=1[s1];"
+                "[s1]"
+                "drawbox=x=0:y=652:w=1080:h=4:color=0xBC151D:t=fill,"
+                "drawbox=x=0:y=1264:w=1080:h=4:color=0xBC151D:t=fill,"
+                f"drawtext={font_opt}text='{t_artist}':fontcolor=0xD6D0C5:fontsize=84:x=(w-text_w)/2:y=235,"
+                f"drawtext={font_opt}text='{t_univ}':fontcolor=0xD6D0C5:fontsize=34:x=(w-text_w)/2:y=338,"
+                "drawbox=x=390:y=402:w=300:h=4:color=0xBC151D:t=fill,"
+                f"drawtext={font_opt}text='{t_title}':fontcolor=0xD6D0C5:fontsize=58:x=(w-text_w)/2:y=1390,"
+                "drawbox=x=390:y=1472:w=300:h=3:color=0xBC151D:t=fill,"
+                f"drawtext={font_opt}text='{t_tag}':fontcolor=0x8A867E:fontsize=24:x=(w-text_w)/2:y=1502"
+                "[vout]"
+            )
+            inputs = ["-i", str(src_path)]
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            *inputs,
+            "-filter_complex",
+            fc,
+            "-map",
+            "[vout]",
+            "-map",
+            "0:a?",
+            *_video_codec_args(encoder, crf, preset),
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            audio_bitrate,
+            "__OUT__",
+        ]
+        return _run_ffmpeg_atomic(cmd, out_path)
+
+    if norm_mode == "center_crop":
         filter_args = ["-vf", "scale=-2:1920:flags=lanczos,crop=1080:1920,unsharp=5:5:0.35:3:3:0.0"]
     else:
         # Dark blurred full-bleed backdrop + centered crisp 16:9 frame (preserves full horizontal framing)
@@ -206,12 +332,15 @@ def finish_hook_master(
     videos_dir: str | Path | None = None,
     encoder: str = "libx264",
     crf_override: int | None = None,
+    apply_watermark: bool | None = None,
 ) -> dict[str, Any]:
     """Run local post-Resolve mastering for a hook, saving outputs to `04_masters/`."""
     hpath = Path(hook_json_path)
     spec = read_json(hpath)
     paths = spec.get("paths") or {}
     mcfg = spec.get("mastering") or {}
+    brand_cfg = {**default_brand_config(), **(spec.get("brand") or {})}
+    tc = spec.get("title_card") or {}
 
     src = Path(input_export).expanduser() if input_export else find_latest_resolve_export(paths["export_dir"])
     if not src.is_file():
@@ -225,7 +354,11 @@ def finish_hook_master(
     target_res = str(mcfg.get("target_resolution", "1920x1080"))
     unsharp = str(mcfg.get("unsharp", "5:5:0.45:3:3:0.0"))
     audio_br = str(mcfg.get("audio_bitrate", "320k"))
-    s_mode = shorts_mode or str(mcfg.get("shorts_mode", "blur_pillar"))
+    s_mode = shorts_mode or str(mcfg.get("shorts_mode", "bizmarke_branded"))
+
+    want_wm = bool(brand_cfg.get("watermark_enabled", False)) if apply_watermark is None else bool(apply_watermark)
+    wm_path = resolve_watermark_path(spec) if want_wm else None
+    emblem_path = resolve_emblem_path(spec)
 
     loudness = measure_loudness(src)
 
@@ -239,11 +372,15 @@ def finish_hook_master(
         preset=preset,
         audio_bitrate=audio_br,
         encoder=encoder,
+        watermark_png=wm_path,
+        watermark_opacity=float(brand_cfg.get("watermark_opacity", 0.18)),
+        watermark_scale_pct=float(brand_cfg.get("watermark_scale_pct", 0.085)),
     )
     outputs: dict[str, Any] = {
         "master_1080p": {
             "path": str(master_1080),
             "bytes": master_1080.stat().st_size,
+            "watermark_applied": wm_path is not None,
             "probe": probe_media(master_1080),
         }
     }
@@ -258,10 +395,16 @@ def finish_hook_master(
             preset=preset,
             audio_bitrate=audio_br,
             encoder=encoder,
+            brand_title=str(tc.get("title") or spec.get("project_name") or slug),
+            artist_wordmark=str(brand_cfg.get("artist_wordmark") or BRAND_NAME),
+            universe_subtitle=str(brand_cfg.get("universe_subtitle") or BRAND_UNIVERSE),
+            tagline=str(brand_cfg.get("tagline") or BRAND_TAGLINE),
+            emblem_png=emblem_path,
         )
         outputs["shorts_9x16"] = {
             "path": str(shorts_out),
             "mode": s_mode,
+            "emblem_embedded": bool(s_mode == "bizmarke_branded" and emblem_path is not None),
             "bytes": shorts_out.stat().st_size,
             "probe": probe_media(shorts_out),
         }
@@ -357,12 +500,43 @@ def run_selftest() -> bool:
                 check=True,
             )
 
-            hook_json = root / "hook.json"
+            # Generate a tiny transparent PNG emblem via FFmpeg for watermark & branded 9:16 test
+            brand_dir = root / "Brand_Assets"
+            brand_dir.mkdir()
+            emblem_png = brand_dir / "bizmarke_direction_b_emblem.png"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0xD6D0C5@0.9:s=128x128:d=1",
+                    "-frames:v",
+                    "1",
+                    str(emblem_png),
+                ],
+                check=True,
+            )
+
+            hook_dir = root / "Hooks" / "selftest_hook"
+            hook_dir.mkdir(parents=True)
+            hook_json = hook_dir / "hook.json"
             write_json_atomic(
                 hook_json,
                 {
                     "slug": "selftest_hook",
+                    "project_name": "BROKEN SIGNAL",
+                    "title_card": {"title": "BROKEN SIGNAL"},
+                    "brand": {
+                        "emblem_path": str(emblem_png),
+                        "watermark_enabled": True,
+                        "watermark_opacity": 0.2,
+                    },
                     "paths": {
+                        "hook_dir": str(hook_dir),
                         "export_dir": str(export_dir),
                         "masters_dir": str(masters_dir),
                     },
@@ -372,7 +546,7 @@ def run_selftest() -> bool:
                         "target_resolution": "1920x1080",
                         "unsharp": "5:5:0.45:3:3:0.0",
                         "audio_bitrate": "192k",
-                        "shorts_mode": "blur_pillar",
+                        "shorts_mode": "bizmarke_branded",
                         "copy_to_videos_dir": True,
                     },
                 },
@@ -386,7 +560,9 @@ def run_selftest() -> bool:
                 videos_dir=videos_dir,
             )
             assert report["loudness"]["available"] is True
+            assert report["outputs"]["master_1080p"]["watermark_applied"] is True
             assert report["outputs"]["master_1080p"]["probe"]["width"] == 1920
+            assert report["outputs"]["shorts_9x16"]["emblem_embedded"] is True
             assert report["outputs"]["shorts_9x16"]["probe"]["width"] == 1080
             assert report["outputs"]["shorts_9x16"]["probe"]["height"] == 1920
             assert report["outputs"]["square_1x1"]["probe"]["width"] == 1080

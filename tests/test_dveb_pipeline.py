@@ -14,6 +14,12 @@ import zipfile
 from pathlib import Path
 
 from dveb.atomic_io import read_json, write_json_atomic
+from dveb.brand_assets import (
+    EMBLEM_FILENAME,
+    audit_brand_compliance,
+    discover_brand_assets,
+    ensure_brand_assets_dir,
+)
 from dveb.config import ConfigStore, drive_relative_pipeline_root, win_to_colab_path
 from dveb.drfx_packager import build_master_library_drfx
 from dveb.fx_compiler import (
@@ -292,6 +298,112 @@ class TestDvebPipeline(unittest.TestCase):
             self.assertTrue(Path(report["outputs"]["shorts_9x16"]["path"]).is_file())
             self.assertEqual(report["outputs"]["shorts_9x16"]["probe"]["width"], 1080)
             self.assertEqual(report["outputs"]["shorts_9x16"]["probe"]["height"], 1920)
+
+    def test_brand_audit_otio_v2_sting_and_branded_9x16(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipeline = root / "Pipeline"
+            brand_dir = ensure_brand_assets_dir(pipeline, create=True)
+            emblem = brand_dir / EMBLEM_FILENAME
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0xD6D0C5@0.95:s=160x160:d=1",
+                    "-frames:v",
+                    "1",
+                    str(emblem),
+                ],
+                check=True,
+            )
+            discovered = discover_brand_assets(pipeline)
+            self.assertTrue(discovered["has_emblem"])
+
+            renders = root / "renders"
+            renders.mkdir()
+            (renders / "shot1.mp4").write_bytes(b"v1")
+            wav = renders / "track.wav"
+            wav.write_bytes(b"RIFFdemo")
+
+            from dveb.hms_bridge import import_folder_to_hook
+
+            spec = import_folder_to_hook(
+                renders_dir=renders,
+                wav_path=wav,
+                slug="brand_demo",
+                pipeline_root=pipeline,
+                preset="PUBLIC_EXECUTION",
+                probe_media_files=False,
+                create_dirs=True,
+            )
+            # Trigger 10% crimson warning on PUBLIC_EXECUTION
+            spec["shots"][0]["fx_stack"]["snare_flash"]["enabled"] = True
+            spec["shots"][0]["fx_stack"]["snare_flash"]["color_hex"] = "#BC151D"
+            audit = audit_brand_compliance(spec, pipeline_root=pipeline)
+            self.assertFalse(audit["ok"])
+            self.assertTrue(any("PUBLIC EXECUTION" in w for w in audit["warnings"]))
+
+            # Restore bone-white flash -> clean pass + V2 Brand Emblem Sting in OTIO
+            spec["shots"][0]["fx_stack"]["snare_flash"]["color_hex"] = "#D6D0C5"
+            hpath = Path(spec["paths"]["hook_json"])
+            write_json_atomic(hpath, spec)
+
+            bundle = build_hook_bundle(hpath)
+            self.assertTrue(bundle["brand_audit"]["ok"])
+            self.assertTrue(bundle["otio"]["emblem_sting_added"])
+            otio = read_json(bundle["otio"]["otio_path"])
+            track_names = [t["name"] for t in otio["tracks"]["children"]]
+            self.assertIn("V2 - Brand Emblem Sting", track_names)
+
+            # Render real FFmpeg 1080p watermark + bizmarke_branded 9:16
+            export_dir = Path(spec["paths"]["export_dir"])
+            src = export_dir / "resolve_out.mov"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=1:size=1280x720:rate=24",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=220:duration=1:sample_rate=48000",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    str(src),
+                ],
+                check=True,
+            )
+            spec["mastering"]["local_preset"] = "ultrafast"
+            spec["mastering"]["local_crf"] = 23
+            write_json_atomic(hpath, spec)
+
+            fin = finish_hook_master(
+                hpath,
+                make_shorts=True,
+                shorts_mode="bizmarke_branded",
+                apply_watermark=True,
+                copy_to_videos=False,
+            )
+            self.assertTrue(fin["outputs"]["master_1080p"]["watermark_applied"])
+            self.assertTrue(fin["outputs"]["shorts_9x16"]["emblem_embedded"])
+            self.assertEqual(fin["outputs"]["shorts_9x16"]["probe"]["width"], 1080)
+            self.assertEqual(fin["outputs"]["shorts_9x16"]["probe"]["height"], 1920)
 
 
 if __name__ == "__main__":

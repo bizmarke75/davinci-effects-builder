@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 from dveb import __version__
+from dveb.atomic_io import read_json
+from dveb.brand_assets import audit_brand_compliance, discover_brand_assets, ensure_brand_assets_dir
 from dveb.config import ConfigStore, drive_relative_pipeline_root, win_to_colab_path
 from dveb.drfx_packager import build_master_library_drfx
 from dveb.hms_bridge import (
@@ -156,6 +158,7 @@ def _cmd_finish(args: argparse.Namespace, store: ConfigStore) -> int:
         videos_dir=cfg.local_videos_dir,
         encoder=args.encoder,
         crf_override=args.crf,
+        apply_watermark=args.watermark,
     )
     print(f"Finished local master for '{report['slug']}':")
     for label, info in report["outputs"].items():
@@ -168,6 +171,22 @@ def _cmd_finish(args: argparse.Namespace, store: ConfigStore) -> int:
             f"  Loudness:      {report['loudness']['integrated_lufs']} LUFS | "
             f"TP {report['loudness']['true_peak_dbtp']} dBTP"
         )
+    return 0
+
+
+def _cmd_brand_check(args: argparse.Namespace, store: ConfigStore) -> int:
+    cfg = store.load()
+    pipeline_root = Path(args.pipeline_root or cfg.pipeline_root)
+    if args.init_assets:
+        ensure_brand_assets_dir(pipeline_root, create=True)
+    assets = discover_brand_assets(pipeline_root)
+    payload: dict = {"brand_assets": assets}
+    if args.target:
+        hpath = resolve_hook_json_path(args.target, pipeline_root)
+        spec = read_json(hpath)
+        payload["hook_slug"] = spec.get("slug")
+        payload["brand_audit"] = audit_brand_compliance(spec, pipeline_root=pipeline_root)
+    print(json.dumps(payload, indent=2))
     return 0
 
 
@@ -185,6 +204,7 @@ def run_all_selftests() -> bool:
     """Run every module's localized `--selftest` driver and summarize results."""
     from dveb import (
         atomic_io,
+        brand_assets,
         config,
         drfx_packager,
         fx_compiler,
@@ -199,6 +219,7 @@ def run_all_selftests() -> bool:
     modules = [
         atomic_io,
         config,
+        brand_assets,
         media_tools,
         fx_presets,
         fx_compiler,
@@ -271,11 +292,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--input", help="Explicit Resolve export file path (defaults to newest in 03_resolve_export/)")
     p_fin.add_argument("--shorts", action="store_true", help="Also render 9:16 vertical Shorts/Reels master")
     p_fin.add_argument("--square", action="store_true", help="Also render 1:1 square promo master")
-    p_fin.add_argument("--shorts-mode", choices=["blur_pillar", "center_crop"], help="Vertical framing mode")
+    p_fin.add_argument("--shorts-mode", choices=["bizmarke_branded", "blur_pillar", "center_crop"], help="Vertical framing mode")
+    p_fin.add_argument("--watermark", action=argparse.BooleanOptionalAction, default=None, help="Overlay Direction B corner watermark on 1080p master")
     p_fin.add_argument("--copy-videos", action=argparse.BooleanOptionalAction, default=None, help="Copy 1080p master to Videos folder")
     p_fin.add_argument("--encoder", choices=["libx264", "nvenc"], default="libx264", help="H.264 encoder")
     p_fin.add_argument("--crf", type=int, help="Override CRF/CQ quality value (default 14)")
     p_fin.add_argument("--pipeline-root", help="Override pipeline root")
+
+    p_bc = sub.add_parser("brand-check", help="Inspect Brand_Assets/ Direction B files and run 10%% Crimson Brand Bible audit")
+    p_bc.add_argument("target", nargs="?", help="Optional hook slug or hook.json path to audit")
+    p_bc.add_argument("--init-assets", action="store_true", help="Create Brand_Assets/ folder and README drop guide")
+    p_bc.add_argument("--pipeline-root", help="Override pipeline root")
 
     p_ui = sub.add_parser("ui", help="Launch the 337 West DaVinci Effects Builder Web Studio UI")
     p_ui.add_argument("--host", help="Bind host (default 127.0.0.1)")
@@ -309,6 +336,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_build_master_pack(args, store)
         if args.command == "finish":
             return _cmd_finish(args, store)
+        if args.command == "brand-check":
+            return _cmd_brand_check(args, store)
         if args.command == "ui":
             return _cmd_ui(args, store)
         if args.command == "selftest":

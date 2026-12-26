@@ -17,6 +17,7 @@ Unified Stage 2 & Stage 3 companion to **Hook Management System (HMS)** (`C:\git
 - **Modular Resolve Free Fusion FX Compiler (`fx_compiler.py`, `fx_presets.py`, `drfx_packager.py`):** Compiles 13 verified Free-tier native Fusion effects and frame-0-safe `Open Sans` Title Cards across 4 brand lanes (`PAINLESS`, `PUBLIC_EXECUTION`, `DOC_BTM`, `CLEAN_DAYLIGHT`) into both per-hook frame-locked `.drfx` bundles and a reusable **337 West Master FX Library `.drfx`**.
 - **OTIO Timeline Enrichment & Beat-Cut Slicing (`otio_enricher.py`):** Produces Resolve-ready `.otio` timelines with color-coded FX/hit markers, optional rapid beat-cut shot slicing (with V2 Adjustment Clip cues), dialogue-aware audio tracks, optional multi-section pre-cut WAVs, and Markdown operator run sheets.
 - **Local Web Studio UI & CLI (`cli.py`, `web_studio.py`, `web/index.html`):** Zero-dependency Python CLI and 337 West dark-industrial local Web UI for clicking beat pins, toggling FX parameters, building bundles, and triggering mastering.
+- **BIZMARKE — THE BLACK SIGNAL Brand Integration (`brand_assets.py`):** Manages `G:\My Drive\DaVinci_Hook_Pipeline\Brand_Assets\` for your standalone Direction B emblem & watermark PNGs, enforces the **70/20/10 palette & 10% Crimson Accent Rule**, auto-places a `V2 - Brand Emblem Sting` track in `.otio`, burns optional Direction B corner watermarks, and renders **`bizmarke_branded` 9:16 Shorts** (top Direction B emblem + `BIZMARKE // THE BLACK SIGNAL`, centered uncropped 16:9 hook, bottom Track Title + crimson rules).
 - **Hybrid Post-Resolve Mastering (`master_finisher.py`, `colab/hook_master_worker.ipynb`):**
   - **Local PC (FFmpeg):** Instant `DNxHR HQ` → Lanczos + unsharp `1080p_Master.mp4` (`CRF 14`, `320k AAC`), `9:16` vertical Shorts (`blur_pillar` or `center_crop`), `1:1` Square promo, EBU R128 loudness audit, and optional copy to `Videos\`.
   - **Colab GPU (`G:\` synced):** Optional pre-Resolve `demucs` drum/vocal stem hit detection and Real-ESRGAN `720p → 1080p` shot upscaling, plus post-Resolve AI `1080p/4K` upscaling, multi-aspect delivery, LUFS audit, and `faster-whisper` timed `.srt` captions.
@@ -45,6 +46,9 @@ Default root (configurable via `dveb config --pipeline-root`): `G:\My Drive\DaVi
 
 ```text
 G:\My Drive\DaVinci_Hook_Pipeline\
+├── Brand_Assets\
+│   ├── bizmarke_direction_b_emblem.png   # Drop standalone 4/4-wing Direction B PNG here
+│   └── bizmarke_direction_b_watermark.png # Optional bone-white corner watermark silhouette
 ├── Master_FX_Library\
 │   └── 337West_Master_FX_Library.drfx    # Install once in Resolve Free for quick reuse
 └── Hooks\
@@ -83,8 +87,11 @@ python -m dveb build <slug>
 # 5. Build the one-time reusable 337 West Master FX Library .drfx
 python -m dveb build-master-pack
 
-# 6. After exporting from Resolve Free into 03_resolve_export/, run Local Fast Finish
-python -m dveb finish <slug> --shorts --copy-videos
+# 6. Check Brand_Assets/ and run the 10% Crimson Brand Bible audit
+python -m dveb brand-check <slug> --init-assets
+
+# 7. After exporting from Resolve Free into 03_resolve_export/, run Local Fast Finish
+python -m dveb finish <slug> --shorts --shorts-mode bizmarke_branded --watermark --copy-videos
 ```
 
 ---

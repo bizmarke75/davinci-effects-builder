@@ -19,6 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from dveb.atomic_io import read_json, write_json_atomic
+from dveb.brand_assets import (
+    audit_brand_compliance,
+    default_brand_config,
+    discover_brand_assets,
+    ensure_brand_assets_dir,
+)
 from dveb.config import (
     ConfigStore,
     drive_relative_pipeline_root,
@@ -55,7 +61,7 @@ def _open_in_file_manager(target: Path) -> None:
         subprocess.Popen(["xdg-open", str(target)])
 
 
-def _enrich_hook_for_ui(spec: dict[str, Any]) -> dict[str, Any]:
+def _enrich_hook_for_ui(spec: dict[str, Any], pipeline_root: str | Path | None = None) -> dict[str, Any]:
     paths = spec.get("paths") or {}
     export_dir = Path(paths.get("export_dir") or "")
     masters_dir = Path(paths.get("masters_dir") or "")
@@ -86,6 +92,7 @@ def _enrich_hook_for_ui(spec: dict[str, Any]) -> dict[str, Any]:
         else []
     )
     out = dict(spec)
+    out["brand"] = {**default_brand_config(), **(spec.get("brand") or {})}
     out["_live"] = {
         "exports": exports,
         "masters": masters,
@@ -93,6 +100,7 @@ def _enrich_hook_for_ui(spec: dict[str, Any]) -> dict[str, Any]:
         "otio_exists": Path(paths.get("otio_path") or "").is_file(),
         "run_sheet_exists": Path(paths.get("run_sheet_path") or "").is_file(),
         "colab_hook_dir": win_to_colab_path(paths.get("hook_dir") or ""),
+        "brand_audit": audit_brand_compliance(out, pipeline_root=pipeline_root),
     }
     return out
 
@@ -156,11 +164,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/state":
                 cfg = self.server.config_store.load()
+                if Path(cfg.pipeline_root).is_dir():
+                    ensure_brand_assets_dir(cfg.pipeline_root, create=True)
                 self._send_json(
                     {
                         "config": cfg.to_dict(),
                         "colab_pipeline_root": win_to_colab_path(cfg.pipeline_root),
                         "colab_drive_relative": drive_relative_pipeline_root(cfg.pipeline_root),
+                        "brand_assets": discover_brand_assets(cfg.pipeline_root),
                         "presets": list_presets_metadata(),
                         "hms_runs": list_hms_runs(cfg.hms_root),
                         "hooks": list_pipeline_hooks(cfg.pipeline_root),
@@ -180,7 +191,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 cfg = self.server.config_store.load()
                 hpath = resolve_hook_json_path(slug, cfg.pipeline_root)
                 spec = read_json(hpath)
-                self._send_json({"hook": _enrich_hook_for_ui(spec)})
+                self._send_json({"hook": _enrich_hook_for_ui(spec, pipeline_root=cfg.pipeline_root)})
                 return
 
             self._send_json({"error": f"Unknown endpoint: {path}"}, HTTPStatus.NOT_FOUND)
@@ -222,7 +233,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     probe_media_files=probe,
                     create_dirs=True,
                 )
-                self._send_json({"ok": True, "hook": _enrich_hook_for_ui(spec)})
+                self._send_json({"ok": True, "hook": _enrich_hook_for_ui(spec, pipeline_root=cfg.pipeline_root)})
                 return
 
             if path == "/api/build-master-pack":
@@ -267,7 +278,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     hook_payload.pop("_live", None)
                     hook_payload["updated_at"] = datetime.now(timezone.utc).isoformat()
                     write_json_atomic(hpath, hook_payload)
-                    self._send_json({"ok": True, "hook": _enrich_hook_for_ui(hook_payload)})
+                    self._send_json({"ok": True, "hook": _enrich_hook_for_ui(hook_payload, pipeline_root=cfg.pipeline_root)})
                     return
 
                 if action == "build":
@@ -278,7 +289,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         write_json_atomic(hpath, hook_payload)
                     result = build_hook_bundle(hpath)
                     updated_spec = read_json(hpath)
-                    self._send_json({"ok": True, "result": result, "hook": _enrich_hook_for_ui(updated_spec)})
+                    self._send_json({"ok": True, "result": result, "hook": _enrich_hook_for_ui(updated_spec, pipeline_root=cfg.pipeline_root)})
                     return
 
                 if action == "finish":
@@ -287,14 +298,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         input_export=body.get("input_export") or None,
                         make_shorts=bool(body.get("make_shorts", False)),
                         make_square=bool(body.get("make_square", False)),
-                        shorts_mode=body.get("shorts_mode") or "blur_pillar",
+                        shorts_mode=body.get("shorts_mode") or "bizmarke_branded",
                         copy_to_videos=body.get("copy_to_videos"),
                         videos_dir=cfg.local_videos_dir,
                         encoder=str(body.get("encoder") or "libx264"),
                         crf_override=int(body["crf"]) if body.get("crf") is not None else None,
+                        apply_watermark=body.get("apply_watermark"),
                     )
                     updated_spec = read_json(hpath)
-                    self._send_json({"ok": True, "report": report, "hook": _enrich_hook_for_ui(updated_spec)})
+                    self._send_json({"ok": True, "report": report, "hook": _enrich_hook_for_ui(updated_spec, pipeline_root=cfg.pipeline_root)})
                     return
 
             self._send_json({"error": f"Unknown endpoint: {path}"}, HTTPStatus.NOT_FOUND)

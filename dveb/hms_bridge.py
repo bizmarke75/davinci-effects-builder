@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from dveb.atomic_io import read_json, write_json_atomic
+from dveb.brand_assets import default_brand_config, ensure_brand_assets_dir
 from dveb.config import ensure_hook_dirs, sanitize_slug, win_to_colab_path
 from dveb.fx_presets import get_preset_stack, normalize_preset_name
 from dveb.media_tools import safe_probe
@@ -244,6 +245,8 @@ def import_hms_run_to_hook(
     raw_slug = slug_override or manifest.get("slug") or manifest.get("run_id", "hook")
     slug = sanitize_slug(raw_slug)
     dirs = ensure_hook_dirs(pipeline_root, slug, create=create_dirs)
+    if create_dirs:
+        ensure_brand_assets_dir(pipeline_root, create=True)
 
     renders_dir = Path(manifest.get("renders_dir") or ".")
     wav_path = _resolve_hms_artifact(manifest, hms_path, "wav")
@@ -369,6 +372,7 @@ def import_hms_run_to_hook(
             "accent_hex": "#BC151D",
             "start_frame": total_video_frames,
         },
+        "brand": default_brand_config(),
         "paths": {
             "hook_dir": str(dirs["hook_dir"]),
             "colab_hook_dir": win_to_colab_path(dirs["hook_dir"]),
@@ -427,6 +431,8 @@ def import_folder_to_hook(
     safe_slug = sanitize_slug(slug)
     preset_key = normalize_preset_name(preset)
     dirs = ensure_hook_dirs(pipeline_root, safe_slug, create=create_dirs)
+    if create_dirs:
+        ensure_brand_assets_dir(pipeline_root, create=True)
 
     beats = parse_beats_file(beats_file) if beats_file else []
     detected_res = "1280x720"
@@ -521,6 +527,7 @@ def import_folder_to_hook(
             "accent_hex": "#BC151D",
             "start_frame": total_video_frames,
         },
+        "brand": default_brand_config(),
         "paths": {
             "hook_dir": str(dirs["hook_dir"]),
             "colab_hook_dir": win_to_colab_path(dirs["hook_dir"]),

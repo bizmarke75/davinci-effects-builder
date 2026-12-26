@@ -587,7 +587,16 @@
       }).join("");
 
       const tc = h.title_card || { enabled: true, title: h.project_name, subtitle: "BIZMARKE — THE BLACK SIGNAL", style: "black_signal", duration_sec: 4.0, accent_hex: "#BC151D" };
+      const br = h.brand || { artist_wordmark: "BIZMARKE", universe_subtitle: "THE BLACK SIGNAL", tagline: "ONE VOICE. TWO NIGHTMARES.", catalog_track_id: "", cover_art_path: "", emblem_path: "", watermark_enabled: true, watermark_opacity: 0.18, end_sting_enabled: true, end_sting_duration_sec: 4.0 };
+      h.brand = br;
+      const ba = (APP_STATE && APP_STATE.brand_assets) || { brand_dir: "", has_emblem: false, emblem_png: "" };
+      const audit = live.brand_audit || { ok: true, warnings: [], infos: [], crimson_ratio: 0 };
       const colabSnippet = `PIPELINE_DRIVE_DIR = "${colabRel}"\nHOOK_SLUG = "${h.slug}"\n# Colab path: ${live.colab_hook_dir}`;
+
+      const auditMsgsHtml = [
+        ...(audit.warnings || []).map(w => `<div style="color:var(--amber); margin-top:4px;">▲ ${escapeHtml(w)}</div>`),
+        ...(audit.infos || []).map(i => `<div class="list-sub" style="margin-top:3px;">• ${escapeHtml(i)}</div>`),
+      ].join("");
 
       ws.innerHTML = `
         <div class="card">
@@ -635,6 +644,49 @@
           </div>
         </div>
 
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <span class="card-title">BIZMARKE — THE BLACK SIGNAL Brand Lock &amp; 337 West Catalog</span>
+              <span class="pill ${audit.ok ? "live" : "warn"}">${audit.ok ? "BRAND PASS (70/20/10)" : "BRAND WARNING"}</span>
+              <span class="pill ${ba.has_emblem ? "live" : "warn"}">${ba.has_emblem ? "DIRECTION B EMBLEM READY" : "NO EMBLEM PNG YET"}</span>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="small cyan" onclick="openFolder('${escapeAttr(ba.brand_dir)}')">Open Brand_Assets</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label>337 West Catalog / Suno Track ID</label>
+              <input type="text" value="${escapeAttr(br.catalog_track_id || "")}" oninput="ACTIVE_HOOK.brand.catalog_track_id = this.value" placeholder="e.g. b2e07a04-... or 337W-042" />
+            </div>
+            <div class="field">
+              <label>Verified 1:1 Cover Art Path (Optional Provenance)</label>
+              <input type="text" value="${escapeAttr(br.cover_art_path || "")}" oninput="ACTIVE_HOOK.brand.cover_art_path = this.value" placeholder="G:\\My Drive\\...\\cover_1x1.png" />
+            </div>
+            <div class="field">
+              <label>Resolve OTIO Direction B End Sting (V2)</label>
+              <label style="display:flex; align-items:center; gap:6px; text-transform:none; color:var(--text); margin-top:4px;">
+                <input type="checkbox" ${br.end_sting_enabled ? "checked" : ""} onchange="ACTIVE_HOOK.brand.end_sting_enabled = this.checked" />
+                Auto-place standalone Direction B PNG on V2 at End Title
+              </label>
+            </div>
+            <div class="field">
+              <label>Corner Direction B Watermark &amp; Opacity (<span id="wmOpVal">${br.watermark_opacity ?? 0.18}</span>)</label>
+              <div style="display:flex; align-items:center; gap:8px; margin-top:4px;">
+                <label style="display:flex; align-items:center; gap:5px; text-transform:none; color:var(--text);">
+                  <input type="checkbox" ${br.watermark_enabled ? "checked" : ""} onchange="ACTIVE_HOOK.brand.watermark_enabled = this.checked" />
+                  Enabled
+                </label>
+                <input type="range" style="flex:1; accent-color:var(--crimson);" min="0.08" max="0.40" step="0.01" value="${br.watermark_opacity ?? 0.18}"
+                       oninput="ACTIVE_HOOK.brand.watermark_opacity = parseFloat(this.value); document.getElementById('wmOpVal').textContent = this.value;" />
+              </div>
+            </div>
+          </div>
+          ${auditMsgsHtml ? `<div style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">${auditMsgsHtml}</div>` : ""}
+        </div>
+
         ${shotsHtml}
 
         <div class="card">
@@ -656,9 +708,11 @@
               <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
                 <label><input type="checkbox" id="finShorts" checked /> Generate 9:16 Vertical Shorts/Reels</label>
                 <label><input type="checkbox" id="finSquare" /> Generate 1:1 Square Promo</label>
+                <label><input type="checkbox" id="finWatermark" ${br.watermark_enabled ? "checked" : ""} /> Burn Direction B Corner Watermark (if PNG in Brand_Assets)</label>
                 <label><input type="checkbox" id="finCopyVideos" checked /> Copy 1080p Master to local Videos folder</label>
                 <div style="display:flex; gap:8px; margin-top:4px;">
                   <select id="finShortsMode">
+                    <option value="bizmarke_branded" selected>9:16 BIZMARKE Branded (70/20/10 + Emblem)</option>
                     <option value="blur_pillar">9:16 Blur-Pillar (No Crop Loss)</option>
                     <option value="center_crop">9:16 Full-Bleed Center Crop</option>
                   </select>
@@ -824,6 +878,7 @@
       const payload = {
         make_shorts: document.getElementById("finShorts").checked,
         make_square: document.getElementById("finSquare").checked,
+        apply_watermark: document.getElementById("finWatermark").checked,
         copy_to_videos: document.getElementById("finCopyVideos").checked,
         shorts_mode: document.getElementById("finShortsMode").value,
         encoder: document.getElementById("finEncoder").value,
