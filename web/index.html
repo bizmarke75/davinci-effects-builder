@@ -111,6 +111,11 @@
       padding: 12px;
       border-bottom: 1px solid var(--border);
     }
+    .side-scroll {
+      max-height: 310px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
     .side-title {
       display: flex;
       justify-content: space-between;
@@ -140,11 +145,13 @@
       display: flex;
       flex-direction: column;
       min-height: 0;
+      min-width: 0;
       overflow: hidden;
     }
     .workspace {
       flex: 1;
       overflow-y: auto;
+      overflow-x: hidden;
       padding: 16px;
     }
     .empty-state {
@@ -284,6 +291,14 @@
     <aside>
       <div class="side-section">
         <div class="side-title">
+          <span>Pipeline Hooks (G:\)</span>
+          <span id="hookCount" class="pill">0</span>
+        </div>
+        <div id="hooksList" class="side-scroll"></div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">
           <span>HMS Stage-1 Runs</span>
           <select id="importPreset" title="Default preset for imported runs">
             <option value="PAINLESS">PAINLESS</option>
@@ -292,15 +307,7 @@
             <option value="CLEAN_DAYLIGHT">DAYLIGHT</option>
           </select>
         </div>
-        <div id="hmsRunsList"></div>
-      </div>
-
-      <div class="side-section">
-        <div class="side-title">
-          <span>Pipeline Hooks (G:\)</span>
-          <span id="hookCount" class="pill">0</span>
-        </div>
-        <div id="hooksList"></div>
+        <div id="hmsRunsList" class="side-scroll"></div>
       </div>
     </aside>
 
@@ -720,8 +727,8 @@
             <input type="checkbox" ${cfg.ambient_drift ? "checked" : ""} onchange="ACTIVE_HOOK.shots[${sIdx}].fx_stack.beat_shake.ambient_drift = this.checked" />
           </label>
           ${slider("shake_amp", "Shake", 0.003, 0.028, 0.001)}
-          ${slider("zoom_punch", "Punch", 0.0, 0.09, 0.005)}
-          ${slider("blend", "Blend", 0.1, 1.0, 0.05)}
+          ${slider("zoom_punch", "Punch", 0.0, 0.09, 0.001)}
+          ${slider("blend", "Blend", 0.1, 1.0, 0.01)}
         `;
       }
       if (modKey === "snare_flash") {
@@ -760,10 +767,10 @@
         `;
       }
       if (modKey === "vignette") {
-        return slider("blend", "Blend", 0.1, 1.0, 0.05) + slider("darkness_gain", "Edge Gain", 0.25, 0.85, 0.05);
+        return slider("blend", "Blend", 0.1, 1.0, 0.01) + slider("darkness_gain", "Edge Gain", 0.25, 0.85, 0.01);
       }
       if (modKey === "film_grain") {
-        return slider("strength", "Strength", 0.01, 0.06, 0.002) + slider("blend", "Blend", 0.1, 0.8, 0.02);
+        return slider("strength", "Strength", 0.01, 0.06, 0.001) + slider("blend", "Blend", 0.1, 0.8, 0.01);
       }
       return "";
     }
