@@ -1,4 +1,21 @@
-"""Atomic forward-slash `.drfx` packager for DaVinci Resolve Free."""
+"""Atomic, forward-slash `.drfx` packager for DaVinci Resolve Free.
+
+Purpose:
+    Package validated Fusion `.setting` macro strings (or an existing `Edit/...`
+    directory tree) into Resolve Free 1-click `.drfx` ZIP bundles, enforcing POSIX
+    forward-slash paths, static Lua safety validation, `testzip()` CRC verification,
+    and atomic sibling temp commits.
+
+Inputs / Outputs:
+    - Takes `{posix_archive_path: lua_text}` maps, source folders, or `hook.json` specs.
+    - Writes committed `.drfx` archives and optional unpacked `FX_Pack_Source/` mirrors.
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.atomic_io` and `dveb.fx_compiler`.
+
+CLI Usage:
+    python -m dveb.drfx_packager --selftest
+"""
 
 from __future__ import annotations
 
@@ -14,12 +31,20 @@ from dveb.fx_compiler import compile_hook_macros, compile_master_library_macros,
 logger = logging.getLogger(__name__)
 
 
+# === 1. CORE DRFX ARCHIVER ===
+
+
 def package_files_to_drfx(
     files_map: dict[str, str],
     out_drfx: str | Path,
     mirror_src_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Write compiled `.setting` files into a verified, forward-slash `.drfx` ZIP archive."""
+    """Write compiled `.setting` files into a verified, forward-slash `.drfx` ZIP archive.
+
+    Raises:
+        ValueError: If `files_map` is empty, an archive path lacks `Edit/`, or Lua validation fails.
+        OSError: If ZIP integrity checks fail or committed output is undersized.
+    """
     if not files_map:
         raise ValueError("Cannot build an empty .drfx package.")
 
@@ -29,8 +54,11 @@ def package_files_to_drfx(
 
     entries: list[dict[str, Any]] = []
     try:
+        logger.info("Packaging %d macro(s) into .drfx: %s", len(files_map), target)
         with zipfile.ZipFile(tmp_drfx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for raw_rel, content in sorted(files_map.items()):
+                # Windows Resolve silently ignores .drfx entries containing backslashes ('\'),
+                # so normalize every archive path strictly to POSIX forward slashes ('/').
                 rel_posix = raw_rel.replace("\\", "/").lstrip("/")
                 if not rel_posix.startswith("Edit/"):
                     raise ValueError(f"Archive path must start with 'Edit/': {rel_posix}")
@@ -42,11 +70,12 @@ def package_files_to_drfx(
                 zf.writestr(rel_posix, data)
                 entries.append({"archive_path": rel_posix, "bytes": len(data)})
 
+                # Optional unpacked source mirror makes manual macro tweaks/diffs fast in Resolve or Git.
                 if mirror_src_dir is not None:
                     mirror_file = Path(mirror_src_dir) / Path(*rel_posix.split("/"))
                     write_text_atomic(mirror_file, content)
 
-        # Verify archive integrity and POSIX slash compliance before atomic commit
+        # Verify archive CRC integrity and POSIX slash compliance before atomic commit.
         with zipfile.ZipFile(tmp_drfx, "r") as zcheck:
             bad = zcheck.testzip()
             if bad is not None:
@@ -56,6 +85,7 @@ def package_files_to_drfx(
                     raise ValueError(f"Windows backslash detected inside .drfx entry: {name}")
 
         commit_temp_file(tmp_drfx, target, min_bytes=64)
+        logger.info("Committed verified .drfx bundle: %s (%d entries, %d bytes)", target, len(entries), target.stat().st_size)
     except Exception:
         tmp_drfx.unlink(missing_ok=True)
         raise
@@ -81,6 +111,9 @@ def package_directory_to_drfx(src_dir: str | Path, out_drfx: str | Path) -> dict
     return package_files_to_drfx(files_map, out_drfx, mirror_src_dir=None)
 
 
+# === 2. HOOK & MASTER LIBRARY BUILDERS ===
+
+
 def build_hook_drfx(hook_spec: dict[str, Any]) -> dict[str, Any]:
     """Compile and package a per-hook `.drfx` bundle + unpacked `FX_Pack_Source/` mirror."""
     files_map = compile_hook_macros(hook_spec)
@@ -98,6 +131,9 @@ def build_master_library_drfx(
     """Compile and package the one-time reusable 337 West Master FX Library `.drfx`."""
     files_map = compile_master_library_macros(pack_name=pack_name)
     return package_files_to_drfx(files_map, out_drfx, mirror_src_dir=mirror_src_dir)
+
+
+# === 3. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

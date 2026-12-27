@@ -1,8 +1,21 @@
 """Modular Native DaVinci Resolve Free (21.x+) Fusion `.setting` Lua compiler.
 
-Compiles composable JSON FX stacks and title configs into verified Resolve Free
-MacroOperator `.setting` files with enforced highlight, edge-mirror, and operator
-guardrails (zero Studio ResolveFX dependencies).
+Purpose:
+    Compile declarative JSON FX stacks and title specs into validated Resolve Free
+    `MacroOperator` `.setting` Lua files with zero Studio ResolveFX dependencies.
+    Enforces hard safety guardrails: clamped additive `SoftGlow` gain (`<= 0.38`),
+    `Edges = 3` (Mirror) on every `Transform`, singular `ChannelBoolean`, `Tools = ordered()`,
+    frame-0 safe title opacity, and bundled `Open Sans` font styles.
+
+Inputs / Outputs:
+    - Takes FX stack dicts, hit frame lists, title card settings, or `hook.json` dicts.
+    - Outputs validated Fusion `.setting` Lua strings or `{posix_archive_path: lua_text}` maps.
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.config` and `dveb.fx_presets`.
+
+CLI Usage:
+    python -m dveb.fx_compiler --selftest
 """
 
 from __future__ import annotations
@@ -16,13 +29,17 @@ from dveb.fx_presets import ANAMORPHIC_TINTS, FX_MODULE_CATALOG, get_preset_stac
 
 logger = logging.getLogger(__name__)
 
-# Hard Free-tier guardrails
+
+# === 1. FREE-TIER GUARDRAILS & CONSTANTS ===
+
+# Hard Free-tier guardrails (prevent blown-out highlights and Studio watermark triggers).
 MAX_SAFE_SOFTGLOW_GAIN = 0.38
 MIN_EFFECT_SOFTGLOW_THRESHOLD = 0.65
 MIN_TITLE_SOFTGLOW_THRESHOLD = 0.40
 MAX_SAFE_CONTRAST = 0.14
 ALLOWED_TITLE_STYLES = {"Regular", "Bold"}
 
+# Substrings that crash Fusion Free or trigger Resolve Studio-only watermarks.
 BANNED_STUDIO_PATTERNS = (
     "ChannelBooleans",  # Plural class name crashes Fusion (must be singular ChannelBoolean)
     "SubTree",  # MacroOperator requires Tools = ordered()
@@ -34,7 +51,11 @@ BANNED_STUDIO_PATTERNS = (
 )
 
 
+# === 2. LUA FORMATTING & EXPRESSION HELPERS ===
+
+
 def clamp(val: float, lo: float, hi: float) -> float:
+    """Clamp a numeric value strictly into `[lo, hi]`."""
     return max(lo, min(hi, float(val)))
 
 
@@ -42,6 +63,7 @@ def hex_to_rgb01(hex_color: str) -> tuple[float, float, float]:
     """Convert `#RRGGBB` to normalized 0..1 RGB tuple (defaults to bone-white #D6D0C5)."""
     cleaned = (hex_color or "").strip().lstrip("#")
     if len(cleaned) != 6 or not re.fullmatch(r"[0-9A-Fa-f]{6}", cleaned):
+        logger.debug("Invalid hex color %r; defaulting to bone-white #D6D0C5", hex_color)
         return (0.839, 0.816, 0.773)
     r = int(cleaned[0:2], 16) / 255.0
     g = int(cleaned[2:4], 16) / 255.0
@@ -55,6 +77,7 @@ def lua_escape(text: str) -> str:
 
 
 def _fmt_num(val: float | int) -> str:
+    """Format int/float cleanly for Lua literals without trailing zeros or `-0`."""
     if isinstance(val, bool):
         return "1" if val else "0"
     if isinstance(val, int):
@@ -68,6 +91,7 @@ def _exp_pulse_sum(hit_frames: list[int], decay: float) -> str:
     clean = sorted({max(0, int(f)) for f in hit_frames})
     if not clean:
         return "0"
+    # Each term peaks at 1.0 when time == f and decays symmetrically via exp(-|time - f| * decay).
     d = _fmt_num(clamp(decay, 0.08, 2.0))
     terms = [f"exp(-abs(time-{f})*{d})" for f in clean]
     return "(" + " + ".join(terms) + ")" if len(terms) > 1 else terms[0]
@@ -79,6 +103,7 @@ def _flash_window_condition(hit_frames: list[int], flash_frames: int) -> str:
     span = max(1, min(6, int(flash_frames)))
     if not clean:
         return "false"
+    # Inclusive frame range [f, f + span - 1] yields an exact N-frame hard flash per hit.
     parts = [f"(time>={f} and time<={f + span - 1})" for f in clean]
     return " or ".join(parts)
 
@@ -193,7 +218,11 @@ def _render_macro(
     return "\n".join(lines)
 
 
+# === 3. EFFECT MACRO COMPILER ===
+
+
 def _merge_stack_defaults(fx_stack: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Fill missing module keys with catalog defaults so partial JSON stacks compile safely."""
     merged: dict[str, dict[str, Any]] = {}
     src = fx_stack or {}
     for mod_key, meta in FX_MODULE_CATALOG.items():
@@ -220,7 +249,8 @@ def compile_effect_macro(
     x_pos = -440.0
     step_x = 115.0
 
-    # Always begin with FilmGrade as stable MainInput1 anchor so input wiring never breaks.
+    # Always begin with FilmGrade as stable MainInput1 anchor so input wiring never breaks
+    # even when optional modules are toggled off.
     fg = stack["film_grade"]
     fg_enabled = bool(fg.get("enabled", True))
     fg_gain = clamp(fg.get("gain", 1.0), 0.5, 1.4) if fg_enabled else 1.0
@@ -521,7 +551,7 @@ def compile_effect_macro(
         prev_op = "ImpactShockBlur"
         x_pos += step_x
 
-    # 9. End-of-Clip Whip-Zoom Surge
+    # 9. End-of-Clip Whip-Zoom Surge (quadratic ramp from start_f -> total_f for snappy acceleration)
     whip = stack["whip_zoom"]
     if whip.get("enabled"):
         ramp = max(6, min(48, int(whip.get("ramp_frames", 14))))
@@ -529,6 +559,7 @@ def compile_effect_macro(
         w_zoom = clamp(whip.get("zoom_amount", 0.16), 0.03, 0.35)
         w_blur = clamp(whip.get("blur_amount", 0.08), 0.01, 0.18)
         w_blend = clamp(whip.get("blend", 0.90), 0.0, 1.0)
+        # Normalized progress squared ((time-start_f)/ramp)^2 eases in slowly then whips fast.
         quad = f"((time-{start_f})/{ramp})*((time-{start_f})/{ramp})"
 
         tools.extend(
@@ -643,7 +674,7 @@ def compile_effect_macro(
         prev_op = "VignetteGrade"
         x_pos += step_x
 
-    # 12. Chromatic Aberration (Transform + singular ChannelBoolean)
+    # 12. Chromatic Aberration (Transform Edges=3 + singular ChannelBoolean red-channel offset)
     ca = stack["chromatic_aberration"]
     if ca.get("enabled"):
         shift = clamp(ca.get("shift_size", 1.0032), 1.0005, 1.012)
@@ -671,6 +702,8 @@ def compile_effect_macro(
                 (x_pos, -49.5),
             )
         )
+        # Fusion Free requires singular "ChannelBoolean" (ToRed=5 pulls Red from Foreground CA_Shift;
+        # Green/Blue/Alpha remain locked to Background for clean lens fringe separation).
         tools.extend(
             _render_tool(
                 "CA_Merge",
@@ -726,7 +759,11 @@ def compile_effect_macro(
     issues = validate_setting_lua(lua_text)
     if issues:
         raise ValueError(f"Compiled macro {macro_name} failed validation: {'; '.join(issues)}")
+    logger.debug("Compiled effect macro '%s' (%d bytes, %d hits, %d controls)", macro_name, len(lua_text), len(hits), len(controls))
     return lua_text
+
+
+# === 4. TITLE MACRO COMPILER ===
 
 
 def compile_title_macro(
@@ -743,7 +780,8 @@ def compile_title_macro(
     is_doc = (style or "").lower() == "documentary"
 
     tools: list[str] = []
-    # Transparent canvas for overlay titles (black_signal) or deep dark canvas (documentary)
+    # Transparent canvas for overlay titles (black_signal) or deep dark canvas (documentary).
+    # UseFrameFormatSettings=1 ensures titles scale automatically on 720p, 1080p, or 4K timelines.
     tools.extend(
         _render_tool(
             "BaseCanvas",
@@ -912,6 +950,8 @@ def compile_title_macro(
             (220, 16.5),
         )
     )
+    # Slow push-in (0.98 -> 1.03) plus a subtle frame-0 impact settle (never fades Gain to 0
+    # so Resolve's Toolbox hover preview and frame 0 always show crisp readable text).
     tools.extend(
         _render_tool(
             "TitleMotion",
@@ -945,7 +985,11 @@ def compile_title_macro(
     issues = validate_setting_lua(lua_text)
     if issues:
         raise ValueError(f"Compiled title macro {macro_name} failed validation: {'; '.join(issues)}")
+    logger.debug("Compiled title macro '%s' (%d bytes, style=%s, dur=%df)", macro_name, len(lua_text), style, dur_f)
     return lua_text
+
+
+# === 5. STATIC LUA VALIDATOR & BATCH COMPILERS ===
 
 
 def validate_setting_lua(lua_text: str) -> list[str]:
@@ -961,7 +1005,7 @@ def validate_setting_lua(lua_text: str) -> list[str]:
         if banned in lua_text:
             issues.append(f"Forbidden pattern detected: {banned}")
 
-    # Balanced braces check outside quotes
+    # Quote- and escape-aware brace depth scan so braces inside StyledText strings don't false-fail.
     depth = 0
     in_str = False
     escaped = False
@@ -1002,6 +1046,7 @@ def compile_hook_macros(hook_spec: dict[str, Any]) -> dict[str, str]:
     pack_name = sanitize_slug(hook_spec.get("pack_name") or hook_spec.get("slug") or "Hook_Pack")
     fps = float(hook_spec.get("timeline", {}).get("fps", 24.0))
     files: dict[str, str] = {}
+    logger.info("Compiling Fusion macros for pack '%s' (%d shot(s), fps=%g)", pack_name, len(hook_spec.get("shots") or []), fps)
 
     for shot in hook_spec.get("shots") or []:
         idx = int(shot.get("index", 1))
@@ -1038,6 +1083,7 @@ def compile_hook_macros(hook_spec: dict[str, Any]) -> dict[str, str]:
         tc["compiled_title_name"] = title_stem
         tc["compiled_title_path"] = rel_title
 
+    logger.info("Compiled %d total macro file(s) for pack '%s'", len(files), pack_name)
     return files
 
 
@@ -1105,7 +1151,11 @@ def compile_master_library_macros(pack_name: str = "337West_Master_FX") -> dict[
         accent_hex="#BC151D",
         duration_frames=96,
     )
+    logger.info("Compiled %d total macro file(s) for pack '%s'", len(files), pack_name)
     return files
+
+
+# === 6. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

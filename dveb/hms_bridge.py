@@ -1,4 +1,22 @@
-"""Stage-1 Hook Management System (HMS) bridge and Hook Pipeline registry."""
+"""Stage-1 Hook Management System (HMS) bridge and Hook Pipeline registry.
+
+Purpose:
+    Discover completed HMS runs (`rollback/manifest_index.json`), parse beat lists
+    (`*_thebeats.txt`) and hook windows (`*_hooktimestamp.txt`), map global beat
+    timestamps into per-shot local frame anchors, import HMS runs or standalone
+    folders into canonical `hook.json` specs, and list live pipeline statuses.
+
+Inputs / Outputs:
+    - Reads HMS run manifests, beats/timestamp text files, and video shot directories.
+    - Writes canonical `<pipeline_root>/Hooks/<slug>/hook.json` specs via `atomic_io`.
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.atomic_io`, `dveb.brand_assets`,
+    `dveb.config`, `dveb.fx_presets`, and `dveb.media_tools`.
+
+CLI Usage:
+    python -m dveb.hms_bridge --selftest
+"""
 
 from __future__ import annotations
 
@@ -15,6 +33,9 @@ from dveb.fx_presets import get_preset_stack, normalize_preset_name
 from dveb.media_tools import safe_probe
 
 logger = logging.getLogger(__name__)
+
+
+# === 1. CONSTANTS & HMS TEXT PARSERS ===
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
 EXPORT_EXTENSIONS = {".mov", ".mp4", ".mkv"}
@@ -36,6 +57,7 @@ def parse_beats_file(beats_path: str | Path) -> list[float]:
                 beats.append(round(val, 4))
         except ValueError:
             logger.warning("Skipping non-numeric beat line %r in %s", text, target)
+    # Deduplicate and sort so downstream frame mapping is strictly monotonic.
     return sorted(set(beats))
 
 
@@ -60,18 +82,23 @@ def parse_hook_timestamp_file(ts_path: str | Path) -> dict[str, float]:
     return {"start_sec": 0.0, "end_sec": 40.0, "duration_sec": 40.0}
 
 
+# === 2. HMS MANIFEST DISCOVERY ===
+
+
 def list_hms_runs(hms_root: str | Path) -> list[dict[str, Any]]:
     """List all HMS runs from `rollback/manifest_index.json`, newest first."""
     root = Path(hms_root).expanduser()
     rollback_dir = root / "rollback"
     index_path = rollback_dir / "manifest_index.json"
     if not index_path.is_file():
+        logger.debug("HMS manifest index not found at %s", index_path)
         return []
 
     index = read_json(index_path)
     run_ids = index.get("runs", [])
     summaries: list[dict[str, Any]] = []
 
+    # Iterate manifest_index.json in reverse so newest HMS runs appear at the top of CLI/UI lists.
     for run_id in reversed(run_ids):
         manifest_path = rollback_dir / str(run_id) / "manifest.json"
         if not manifest_path.is_file():
@@ -133,12 +160,16 @@ def load_hms_run(hms_root: str | Path, run_id: str | None = None) -> dict[str, A
     return read_json(manifest_path)
 
 
+# === 3. BEAT-TO-SHOT MAPPING & HIT SELECTION ===
+
+
 def map_beats_to_shots(
     beats: list[float],
     shots: list[dict[str, Any]],
     fps: float = 24.0,
 ) -> list[dict[str, Any]]:
     """Attach timeline offsets and per-shot local beat frames to every shot dict."""
+    # Walk shots sequentially using cumulative frame cursors to avoid floating-point drift.
     cursor_frame = 0
     for shot in shots:
         frames = max(1, int(round(float(shot.get("frames", 240)))))
@@ -152,6 +183,7 @@ def map_beats_to_shots(
             if start_sec <= beat_sec < end_sec:
                 local_sec = round(beat_sec - start_sec, 4)
                 local_frame = int(round(local_sec * fps))
+                # Clamp inside [0, frames - 1] so rounding never places a hit past clip EOF.
                 local_frame = max(0, min(frames - 1, local_frame))
                 local_beats.append(
                     {
@@ -181,6 +213,7 @@ def auto_select_hit_frames(
     """Pick evenly spaced interior beat frames inside a shot as default FX hit anchors."""
     if not local_beats or max_hits <= 0:
         return []
+    # Leave an 8-frame margin at head and tail so impact shakes/flashes don't collide with cuts.
     interior = [
         b["local_frame"]
         for b in local_beats
@@ -207,6 +240,7 @@ def _resolve_hms_artifact(
     name = manifest.get(field)
     if not name:
         return None
+    # Search order: manifest output_dir -> renders_dir -> run rollback backup -> repo output/.
     candidates: list[Path] = []
     if manifest.get("output_dir"):
         candidates.append(Path(manifest["output_dir"]) / name)
@@ -220,7 +254,11 @@ def _resolve_hms_artifact(
     for cand in candidates:
         if cand.is_file():
             return cand
+    logger.debug("HMS artifact '%s' (%s) not found in candidates; returning primary path", field, name)
     return candidates[0] if candidates else None
+
+
+# === 4. HOOK IMPORT & PIPELINE REGISTRY ===
 
 
 def _title_from_slug(slug: str) -> str:
@@ -408,6 +446,7 @@ def import_hms_run_to_hook(
 
     if create_dirs:
         write_json_atomic(dirs["hook_json"], hook_spec)
+    logger.info("Imported HMS run '%s' -> hook '%s' (%d shots, %d beats)", manifest.get("run_id"), slug, len(shots), len(beats))
     return hook_spec
 
 
@@ -566,6 +605,7 @@ def import_folder_to_hook(
 
     if create_dirs:
         write_json_atomic(dirs["hook_json"], hook_spec)
+    logger.info("Imported folder '%s' -> hook '%s' (%d shots, %d beats)", rdir, safe_slug, len(shots), len(beats))
     return hook_spec
 
 
@@ -603,6 +643,7 @@ def list_pipeline_hooks(pipeline_root: str | Path) -> list[dict[str, Any]]:
         drfx_exists = Path(spec.get("paths", {}).get("drfx_path") or "").is_file()
         otio_exists = Path(spec.get("paths", {}).get("otio_path") or "").is_file()
 
+        # Live filesystem status priority: mastered > export_ready > bundle_built > imported.
         status = spec.get("status", "imported")
         if masters:
             status = "mastered"
@@ -644,6 +685,9 @@ def resolve_hook_json_path(target: str | Path, pipeline_root: str | Path) -> Pat
     if by_slug.is_file():
         return by_slug
     raise FileNotFoundError(f"Could not find hook.json for '{target}' (checked {candidate} and {by_slug})")
+
+
+# === 5. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

@@ -1,4 +1,25 @@
-"""Post-Resolve local FFmpeg Master Finisher (1080p Lanczos+unsharp, 9:16 Shorts, 1:1 Square, LUFS audit)."""
+"""Post-Resolve local FFmpeg Master Finisher (1080p, 9:16 Shorts, 1:1 Square, LUFS audit).
+
+Purpose:
+    Convert a DaVinci Resolve Free mezzanine export (ideally `DNxHR HQ .mov`) into
+    release-ready delivery masters using FFmpeg (`libx264` or `h264_nvenc`):
+      - 1920x1080 Lanczos + unsharp master (+ optional Direction B corner watermark)
+      - 1080x1920 9:16 Shorts (`bizmarke_branded` 70/20/10, `blur_pillar`, or `center_crop`)
+      - 1080x1080 1:1 square promo
+      - EBU R128 integrated LUFS & True Peak audit + JSON master report
+
+Inputs / Outputs:
+    - Reads `<pipeline_root>/Hooks/<slug>/hook.json` and the newest export in `03_resolve_export/` (or `--input`).
+    - Atomically writes `.mp4` masters and `<slug>_master_report.json` under `04_masters/`
+      plus an optional 1080p copy inside `local_videos_dir`.
+
+Dependencies:
+    Python 3.10+ standard library, `dveb.atomic_io`, `dveb.brand_assets`, `dveb.config`,
+    `dveb.media_tools`, and `ffmpeg`/`ffprobe` on `PATH`.
+
+CLI Usage:
+    python -m dveb.master_finisher --selftest
+"""
 
 from __future__ import annotations
 
@@ -28,6 +49,9 @@ from dveb.config import sanitize_slug
 from dveb.media_tools import probe_media
 
 logger = logging.getLogger(__name__)
+
+
+# === 1. EXPORT DISCOVERY & EBU R128 LOUDNESS ===
 
 EXPORT_EXTENSIONS = {".mov", ".mp4", ".mkv"}
 
@@ -61,6 +85,7 @@ def measure_loudness(media_path: str | Path) -> dict[str, Any]:
         "null",
         "-",
     ]
+    # FFmpeg's loudnorm filter prints its JSON summary block to stderr (not stdout).
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     stderr = proc.stderr or ""
     matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr, flags=re.DOTALL)
@@ -79,9 +104,14 @@ def measure_loudness(media_path: str | Path) -> dict[str, Any]:
         return {"available": False, "raw_note": "Could not parse loudnorm JSON."}
 
 
+# === 2. FFMPEG RENDER PIPELINES (1080P / 9:16 / 1:1) ===
+
+
 def _video_codec_args(encoder: str, crf: int, preset: str) -> list[str]:
+    """Return FFmpeg video codec flags for CPU `libx264` or GPU `h264_nvenc`."""
     enc = (encoder or "libx264").lower()
     if enc in ("nvenc", "h264_nvenc"):
+        # p6 + CQ maps closely to libx264 slow/CRF quality while offloading encode to NVIDIA NVENC.
         return ["-c:v", "h264_nvenc", "-preset", "p6", "-cq", str(crf), "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
 
@@ -92,6 +122,7 @@ def _run_ffmpeg_atomic(cmd_template: list[str], out_path: Path) -> Path:
     tmp_path = out_path.with_name(f".{out_path.stem}.tmp{out_path.suffix}")
     cmd = [str(tmp_path) if arg == "__OUT__" else arg for arg in cmd_template]
     try:
+        logger.debug("Running FFmpeg render -> %s", out_path)
         subprocess.run(cmd, check=True)
         return commit_temp_file(tmp_path, out_path, min_bytes=1024)
     except Exception:
@@ -198,7 +229,8 @@ def render_vertical_shorts(
         t_tag = ffmpeg_escape_drawtext(tagline or BRAND_TAGLINE)
 
         has_emblem = emblem_png is not None and Path(emblem_png).is_file() and Path(emblem_png).stat().st_size > 0
-        # 70/20/10 BIZMARKE 9:16 frame: #080808 foundation, centered uncropped 16:9 (1080x608), #BC151D 4px rules
+        # 70/20/10 BIZMARKE 9:16 layout: #080808 foundation, centered uncropped 16:9 (1080x608 at y=656),
+        # and 4px #BC151D crimson rules at y=652/y=1264 separating header/footer lockups.
         if has_emblem:
             fc = (
                 "color=c=0x080808:s=1080x1920:r=24[canvas];"
@@ -322,6 +354,9 @@ def render_square_promo(
     return _run_ffmpeg_atomic(cmd, out_path)
 
 
+# === 3. MASTERING ORCHESTRATOR ===
+
+
 def finish_hook_master(
     hook_json_path: str | Path,
     input_export: str | Path | None = None,
@@ -360,6 +395,7 @@ def finish_hook_master(
     wm_path = resolve_watermark_path(spec) if want_wm else None
     emblem_path = resolve_emblem_path(spec)
 
+    logger.info("Mastering hook '%s' from %s (encoder=%s, crf=%d, shorts=%s, square=%s)", slug, src, encoder, crf, make_shorts, make_square)
     loudness = measure_loudness(src)
 
     master_1080 = masters_dir / f"{slug}_1080p_Master.mp4"
@@ -458,6 +494,9 @@ def finish_hook_master(
     spec["updated_at"] = datetime.now(timezone.utc).isoformat()
     write_json_atomic(hpath, spec)
     return report
+
+
+# === 4. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

@@ -1,4 +1,21 @@
-"""Media probing, 16/24/32-bit WAV RMS scanning, contact sheets, and lossless pre-cut WAV builder."""
+"""Media probing, 16/24/32-bit WAV RMS scanning, contact sheets, and lossless pre-cut WAV builder.
+
+Purpose:
+    Inspect video/audio streams via `ffprobe`, compute timestamped RMS energy windows
+    from uncompressed PCM WAV files (including 24-bit HMS outputs), generate 1-fps
+    contact sheets for visual highlight QA, and assemble atomic pre-cut WAVs with
+    optional lead silence, J-cut fades, crossfades, and MP3 ear-check previews.
+
+Inputs / Outputs:
+    - Input video/audio paths and JSON slice specs (`start`, `end`, `fade_in`, `fade_out`, `crossfade_in`).
+    - Outputs normalized metadata dicts, RMS rows, contact-sheet JPG paths, or committed WAV/MP3 files.
+
+Dependencies:
+    Python 3.10+ standard library, `dveb.atomic_io`, and `ffmpeg` / `ffprobe` on `PATH`.
+
+CLI Usage:
+    python -m dveb.media_tools --selftest
+"""
 
 from __future__ import annotations
 
@@ -16,11 +33,24 @@ from typing import Any
 from dveb.atomic_io import commit_temp_file
 
 logger = logging.getLogger(__name__)
+
+
+# === 1. CONFIGURATION ===
+
 FFPROBE_TIMEOUT_SECONDS = 30.0
 
 
+# === 2. FFPROBE MEDIA INSPECTION ===
+
+
 def probe_media(path: str | Path, timeout: float = FFPROBE_TIMEOUT_SECONDS) -> dict[str, Any]:
-    """Return validated ffprobe stream metadata for video or audio files."""
+    """Return validated ffprobe stream metadata for video or audio files.
+
+    Raises:
+        FileNotFoundError: If the media file or `ffprobe` binary is missing.
+        ValueError: If the media file is 0 bytes.
+        TimeoutError: If `ffprobe` exceeds `timeout` seconds.
+    """
     media_path = Path(path)
     if not media_path.is_file():
         raise FileNotFoundError(f"Media file not found: {media_path}")
@@ -38,6 +68,7 @@ def probe_media(path: str | Path, timeout: float = FFPROBE_TIMEOUT_SECONDS) -> d
         str(media_path),
     ]
     try:
+        logger.debug("Probing media via ffprobe: %s (timeout=%.1fs)", media_path, timeout)
         result = subprocess.run(
             command,
             capture_output=True,
@@ -69,6 +100,8 @@ def probe_media(path: str | Path, timeout: float = FFPROBE_TIMEOUT_SECONDS) -> d
         except (TypeError, ValueError):
             return default
 
+    # Fall back from container duration to stream-level duration because some raw/MKV files
+    # omit format.duration or report 0.
     duration = as_float(data.get("format", {}).get("duration"), 0.0)
     if duration <= 0.0 and video:
         duration = as_float(video.get("duration"), 0.0)
@@ -80,6 +113,8 @@ def probe_media(path: str | Path, timeout: float = FFPROBE_TIMEOUT_SECONDS) -> d
     fps_str: str | None = None
     fps_float = 24.0
     if video:
+        # Prefer avg_frame_rate (true playback rate) and fall back to r_frame_rate (timebase guess)
+        # when a container lacks avg_frame_rate or reports "0/0".
         for candidate in (video.get("avg_frame_rate"), video.get("r_frame_rate")):
             if not candidate:
                 continue
@@ -92,6 +127,7 @@ def probe_media(path: str | Path, timeout: float = FFPROBE_TIMEOUT_SECONDS) -> d
             except (ValueError, ZeroDivisionError):
                 continue
 
+    # Estimate frame count from duration * fps if the container header omits nb_frames.
     nb_frames = as_int(video.get("nb_frames"), 0) if video else 0
     if nb_frames <= 0 and video and duration > 0.0:
         nb_frames = max(1, int(round(duration * fps_float)))
@@ -142,6 +178,9 @@ def safe_probe(path: str | Path) -> dict[str, Any]:
         }
 
 
+# === 3. WAV PCM RMS DSP SCANNER ===
+
+
 def _decode_pcm_rms_db(raw: bytes, sampwidth: int) -> float:
     """Compute RMS dBFS for 16-bit, 24-bit, or 32-bit signed little-endian PCM bytes."""
     if not raw or sampwidth not in (2, 3, 4):
@@ -150,11 +189,13 @@ def _decode_pcm_rms_db(raw: bytes, sampwidth: int) -> float:
     if count <= 0:
         return -96.0
 
+    # Decode each PCM width against its signed full-scale denominator (2^(bits-1)).
     if sampwidth == 2:
         samples = struct.unpack(f"<{count}h", raw[: count * 2])
         scale = 32768.0
         sq_sum = sum(float(s) * float(s) for s in samples)
     elif sampwidth == 3:
+        # Python's struct module has no native 24-bit integer code, so unpack 3-byte slices manually.
         scale = 8388608.0
         sq_sum = 0.0
         for idx in range(0, count * 3, 3):
@@ -165,6 +206,7 @@ def _decode_pcm_rms_db(raw: bytes, sampwidth: int) -> float:
         scale = 2147483648.0
         sq_sum = sum(float(s) * float(s) for s in samples)
 
+    # Add a tiny 1e-9 noise floor epsilon so digital silence never triggers math.log10(0).
     rms = math.sqrt(sq_sum / count) / scale
     return round(20.0 * math.log10(rms + 1e-9), 2)
 
@@ -189,8 +231,10 @@ def scan_wav_rms(
         total_sec = wf.getnframes() / float(sr)
         t0 = max(0.0, float(start_sec))
         t1 = min(total_sec, float(end_sec) if end_sec is not None else total_sec)
+        logger.debug("Scanning WAV RMS: %s (%.2f..%.2fs, step=%.2fs, %d-bit @ %d Hz)", target, t0, t1, step_sec, sw * 8, sr)
         t = t0
         while t < t1:
+            # Clamp frame position inside valid range so rounding near EOF never raises wave.Error.
             wf.setpos(min(wf.getnframes() - 1, int(t * sr)))
             raw = wf.readframes(max(1, int(step_sec * sr)))
             if not raw:
@@ -199,6 +243,9 @@ def scan_wav_rms(
             rows.append({"time_sec": round(t, 3), "rms_db": db})
             t += step_sec
     return rows
+
+
+# === 4. CONTACT SHEETS & LOSSLESS PRE-CUT WAV ===
 
 
 def extract_contact_sheets(
@@ -218,6 +265,7 @@ def extract_contact_sheets(
         grid = out / f"shot{idx}_grid.jpg"
         tmp_grid = out / f".shot{idx}_grid.tmp.jpg"
         try:
+            logger.debug("Extracting %dx%d contact sheet for shot %d: %s", cols, rows, idx, sp)
             subprocess.run(
                 [
                     "ffmpeg",
@@ -264,6 +312,8 @@ def build_precut_wav(
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_wav = target.with_name(f".{target.stem}.tmp.wav")
 
+    # Build one FFmpeg trim+fade chain per slice; input [0:a] is synthetic silence (anullsrc)
+    # and input [1:a] is the master source WAV.
     filters: list[str] = []
     labels: list[tuple[str, float]] = []
     for i, sl in enumerate(slices):
@@ -284,12 +334,14 @@ def build_precut_wav(
         filters.append(",".join(chain) + f"[{lbl}]")
         labels.append((lbl, float(sl.get("crossfade_in", 0.0))))
 
+    # Prepend leading silence when keeping dialogue/intro shots clean before a musical J-cut.
     if lead_silence_sec > 0:
         cur = "a0"
         filters.append(f"[0:a][{labels[0][0]}]concat=n=2:v=0:a=1[{cur}]")
     else:
         cur = labels[0][0]
 
+    # Join subsequent slices with triangular crossfade when requested, otherwise hard concat.
     for idx in range(1, len(labels)):
         nxt, xfade = labels[idx]
         out_lbl = f"m{idx}"
@@ -318,6 +370,7 @@ def build_precut_wav(
         str(tmp_wav),
     ]
     try:
+        logger.info("Building pre-cut WAV (%d slice(s), lead_silence=%.2fs): %s", len(slices), lead_silence_sec, target)
         subprocess.run(cmd, check=True)
         commit_temp_file(tmp_wav, target, min_bytes=44)
     except Exception:
@@ -332,6 +385,7 @@ def build_precut_wav(
         "channels": meta["channels"],
     }
 
+    # Optional compact 64 kbps mono MP3 preview for fast ear-checking across splice points.
     if preview_mp3 is not None:
         prev = Path(preview_mp3)
         prev.parent.mkdir(parents=True, exist_ok=True)
@@ -365,6 +419,9 @@ def build_precut_wav(
             raise
 
     return result
+
+
+# === 5. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

@@ -1,4 +1,20 @@
-"""Brand lane FX presets and Resolve Free Fusion module catalog for dveb."""
+"""Brand lane FX presets and Resolve Free Fusion module catalog for `dveb`.
+
+Purpose:
+    Define the single source of truth for all 13 Free-tier Fusion FX modules,
+    anamorphic lens tint RGB ratios, and the 4 BIZMARKE/337 West brand-lane presets
+    (`PAINLESS`, `PUBLIC_EXECUTION`, `DOC_BTM`, `CLEAN_DAYLIGHT`).
+
+Inputs / Outputs:
+    - Takes optional case-insensitive preset names or aliases.
+    - Returns deep-copied module stacks and UI metadata dicts so edits never mutate globals.
+
+Dependencies:
+    Python 3.10+ standard library only (`copy`, `logging`).
+
+CLI Usage:
+    python -m dveb.fx_presets --selftest
+"""
 
 from __future__ import annotations
 
@@ -8,7 +24,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+# === 1. FREE-TIER MODULE CATALOG ===
+
 # Guaranteed Free-tier Fusion module catalog (drives both fx_compiler and Web Studio UI).
+# Keep SoftGlow gains <= 0.38 everywhere here so additive highlights never clip on 720p footage.
 FX_MODULE_CATALOG: dict[str, dict[str, Any]] = {
     "film_grade": {
         "label": "Film Grade (Contrast / Lift / Sat)",
@@ -172,6 +192,7 @@ FX_MODULE_CATALOG: dict[str, dict[str, Any]] = {
     },
 }
 
+# RGB ColorScale multipliers applied to SoftGlow inside Anamorphic Horizontal Flare.
 ANAMORPHIC_TINTS: dict[str, tuple[float, float, float]] = {
     "cyan": (0.12, 0.85, 1.50),
     "crimson": (1.65, 0.22, 0.18),
@@ -180,8 +201,12 @@ ANAMORPHIC_TINTS: dict[str, tuple[float, float, float]] = {
 }
 
 
+# === 2. BRAND LANE PRESETS ===
+
+
 def _make_stack(**overrides: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Create a complete module stack from catalog defaults merged with overrides."""
+    # Deep-copy catalog defaults so mutating one preset/shot stack never leaks into another.
     stack: dict[str, dict[str, Any]] = {
         key: copy.deepcopy(meta["defaults"]) for key, meta in FX_MODULE_CATALOG.items()
     }
@@ -249,6 +274,9 @@ BRAND_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+# === 3. PRESET LOOKUP & METADATA ===
+
+
 def normalize_preset_name(name: str | None) -> str:
     """Resolve a case-insensitive preset name to a valid key in BRAND_PRESETS."""
     if not name:
@@ -256,6 +284,7 @@ def normalize_preset_name(name: str | None) -> str:
     key = name.strip().upper().replace("-", "_").replace(" ", "_")
     if key in BRAND_PRESETS:
         return key
+    # Support short CLI/UI aliases and default unknown strings safely to PAINLESS.
     aliases = {
         "PUBLIC": "PUBLIC_EXECUTION",
         "EXECUTION": "PUBLIC_EXECUTION",
@@ -264,12 +293,16 @@ def normalize_preset_name(name: str | None) -> str:
         "DAYLIGHT": "CLEAN_DAYLIGHT",
         "CLEAN": "CLEAN_DAYLIGHT",
     }
-    return aliases.get(key, "PAINLESS")
+    resolved = aliases.get(key, "PAINLESS")
+    if key not in aliases:
+        logger.debug("Unknown preset %r; falling back to %s", name, resolved)
+    return resolved
 
 
 def get_preset_stack(preset_name: str) -> dict[str, dict[str, Any]]:
     """Return a fresh deep copy of the FX module stack for the requested preset."""
     key = normalize_preset_name(preset_name)
+    # Deep copy guarantees callers (Web Studio edits, hook overrides) never mutate global defaults.
     return copy.deepcopy(BRAND_PRESETS[key]["stack"])
 
 
@@ -295,6 +328,9 @@ def list_presets_metadata() -> dict[str, Any]:
             for key, val in BRAND_PRESETS.items()
         },
     }
+
+
+# === 4. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

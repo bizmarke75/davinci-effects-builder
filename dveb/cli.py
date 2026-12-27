@@ -1,4 +1,23 @@
-"""Unified CLI entrypoint for DaVinci Effects Builder (`dveb`)."""
+"""Unified CLI entrypoint for DaVinci Effects Builder (`dveb`).
+
+Purpose:
+    Provide command-line orchestration for Stage 2 & Stage 3 HMS post-production:
+    `config`, `hms-list`, `hooks`, `import-hms`, `import-folder`, `build`,
+    `build-master-pack`, `finish`, `brand-check`, `ui`, and `selftest`.
+
+Inputs / Outputs:
+    - Reads CLI flags, persisted `%LOCALAPPDATA%\\DaVinciEffectsBuilder\\config.json`,
+      and HMS / pipeline directories.
+    - Writes human-readable summaries or pure JSON to `stdout` (logs go to `stderr` only).
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.*` package modules.
+
+CLI Usage:
+    python -m dveb --help
+    python -m dveb selftest
+    python -m dveb.cli --selftest
+"""
 
 from __future__ import annotations
 
@@ -26,6 +45,9 @@ from dveb.otio_enricher import build_hook_bundle
 logger = logging.getLogger(__name__)
 
 
+# === 1. SUBCOMMAND HANDLERS ===
+
+
 def _cmd_config(args: argparse.Namespace, store: ConfigStore) -> int:
     updates = {}
     if args.hms_root:
@@ -42,6 +64,7 @@ def _cmd_config(args: argparse.Namespace, store: ConfigStore) -> int:
     payload["config_file"] = str(store.config_path)
     payload["colab_pipeline_root"] = win_to_colab_path(cfg.pipeline_root)
     payload["colab_drive_relative"] = drive_relative_pipeline_root(cfg.pipeline_root)
+    # Always emit pure JSON to stdout so automation scripts can pipe `dveb config` directly.
     print(json.dumps(payload, indent=2))
     return 0
 
@@ -186,6 +209,7 @@ def _cmd_brand_check(args: argparse.Namespace, store: ConfigStore) -> int:
         spec = read_json(hpath)
         payload["hook_slug"] = spec.get("slug")
         payload["brand_audit"] = audit_brand_compliance(spec, pipeline_root=pipeline_root)
+    # Emit pure JSON to stdout so automation scripts can pipe `dveb brand-check` directly.
     print(json.dumps(payload, indent=2))
     return 0
 
@@ -198,6 +222,9 @@ def _cmd_ui(args: argparse.Namespace, store: ConfigStore) -> int:
     port = int(args.port or cfg.web_port)
     run_server(host=host, port=port, open_browser=not args.no_browser, config_store=store)
     return 0
+
+
+# === 2. SELFTEST RUNNER ===
 
 
 def run_all_selftests() -> bool:
@@ -237,6 +264,9 @@ def run_all_selftests() -> bool:
     if not run_selftest():
         all_ok = False
     return all_ok
+
+
+# === 3. ARGUMENT PARSER & ENTRYPOINT ===
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -299,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--crf", type=int, help="Override CRF/CQ quality value (default 14)")
     p_fin.add_argument("--pipeline-root", help="Override pipeline root")
 
+    # Note: double '%' ("10%%") is required because argparse formats help strings via printf interpolation.
     p_bc = sub.add_parser("brand-check", help="Inspect Brand_Assets/ Direction B files and run 10%% Crimson Brand Bible audit")
     p_bc.add_argument("target", nargs="?", help="Optional hook slug or hook.json path to audit")
     p_bc.add_argument("--init-assets", action="store_true", help="Create Brand_Assets/ folder and README drop guide")
@@ -314,6 +345,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments, dispatch the requested subcommand, and return an OS exit code."""
+    # Python's default StreamHandler writes INFO/ERROR logs to stderr, keeping stdout clean for --json commands.
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
     parser = build_parser()
     args = parser.parse_args(argv)

@@ -1,4 +1,23 @@
-"""Resolve Free OpenTimelineIO (.otio) enricher, beat-cut slicer, and bundle orchestrator."""
+"""Resolve Free OpenTimelineIO (`.otio`) enricher, beat-cut slicer, and bundle orchestrator.
+
+Purpose:
+    Build Resolve Free compatible `.otio` timelines (`RationalTime.1`, `Clip.2`,
+    percent-encoded `file:///` media URLs), optionally slice shots on HMS beats,
+    carve clip handles automatically for native `SMPTE_Dissolve` (`Transition.1`)
+    transitions, place standalone Direction B emblem end stings on `V2`, generate
+    operator markdown Run Sheets, and orchestrate the full per-hook build bundle.
+
+Inputs / Outputs:
+    - Reads/updates `<pipeline_root>/Hooks/<slug>/hook.json`.
+    - Writes `.drfx`, `.otio`, optional pre-cut `.wav`/`.mp3`, and Run Sheet `.md` atomically.
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.atomic_io`, `dveb.brand_assets`,
+    `dveb.config`, `dveb.drfx_packager`, `dveb.fx_presets`, `dveb.hms_bridge`, `dveb.media_tools`.
+
+CLI Usage:
+    python -m dveb.otio_enricher --selftest
+"""
 
 from __future__ import annotations
 
@@ -20,7 +39,11 @@ from dveb.media_tools import build_precut_wav
 logger = logging.getLogger(__name__)
 
 
+# === 1. OTIO SCHEMA PRIMITIVES ===
+
+
 def _rt(val: float, rate: float = 24.0) -> dict[str, Any]:
+    # Resolve requires "RationalTime.1" (never legacy "Time.1").
     return {"OTIO_SCHEMA": "RationalTime.1", "rate": float(rate), "value": float(val)}
 
 
@@ -54,6 +77,8 @@ def file_url(path_str: str | Path) -> str:
     posix = str(path_str).replace("\\", "/")
     if posix.startswith("file:///"):
         return posix
+    # Percent-encode spaces and reserved chars (e.g. "down the drain" -> "down%20the%20drain")
+    # so Resolve Free locates source clips cleanly on Windows.
     encoded = urllib.parse.quote(posix.lstrip("/"), safe=":/()_-.,")
     return "file:///" + encoded
 
@@ -134,6 +159,9 @@ def _track(name: str, kind: str, children: list[dict[str, Any]]) -> dict[str, An
     }
 
 
+# === 2. BEAT-CUT SLICING & TIMELINE BUILDER ===
+
+
 def _compute_beat_cut_points(
     local_beats: list[dict[str, Any]],
     total_frames: int,
@@ -144,6 +172,7 @@ def _compute_beat_cut_points(
     step = max(1, int(every_n_beats))
     min_gap = max(2, int(min_cut_frames))
     selected = [int(b["local_frame"]) for i, b in enumerate(local_beats) if i % step == 0]
+    # Keep cuts >= min_gap away from both previous cut and clip EOF to avoid 1-2 frame flashes.
     cuts: list[int] = [0]
     for frame in sorted(set(selected)):
         if frame - cuts[-1] >= min_gap and total_frames - frame >= min_gap:
@@ -163,6 +192,7 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
     pack_name = sanitize_slug(hook_spec.get("pack_name") or hook_spec.get("slug") or "Hook_Pack")
     shots = hook_spec.get("shots") or []
     beats = hook_spec.get("beats") or []
+    logger.info("Building enriched OTIO for '%s' (%d shot(s), %d beat(s), fps=%g)", pack_name, len(shots), len(beats), fps)
     map_beats_to_shots(beats, shots, fps=fps)
 
     v1_clips: list[dict[str, Any]] = []
@@ -193,7 +223,8 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
             in_off = max(1, tr_frames // 2)
             out_off = max(1, tr_frames - in_off)
 
-            # Ensure outgoing (previous) V1 clip has >= out_off tail handle frames
+            # Ensure outgoing (previous) V1 clip has >= out_off tail handle frames inside available_range;
+            # otherwise Resolve clips or drops the dissolve on import.
             prev_clip = v1_clips[-1]
             if prev_clip.get("OTIO_SCHEMA") == "Clip.2":
                 p_start = float(prev_clip["source_range"]["start_time"]["value"])
@@ -204,13 +235,15 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
                     shrink = out_off - tail_handle
                     prev_clip["source_range"]["duration"]["value"] = float(p_dur - shrink)
                     cursor_frame = max(0, int(round(cursor_frame - shrink)))
+                    logger.debug("Carved %.0ff tail handle on outgoing clip '%s'", shrink, prev_clip["name"])
 
-            # Ensure incoming clip has >= in_off head handle frames without exceeding avail_frames
+            # Ensure incoming clip has >= in_off head handle frames without exceeding avail_frames.
             if src_start < in_off and total_frames > in_off + 4:
                 head_need = in_off - src_start
                 src_start = in_off
                 if src_start + total_frames > avail_frames:
                     total_frames = max(4, avail_frames - src_start)
+                logger.debug("Carved %.0ff head handle on incoming clip '%s'", head_need, shot_name)
 
             v1_clips.append(
                 _transition(
@@ -466,6 +499,14 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
 
     out_otio = Path(paths["otio_path"])
     write_json_atomic(out_otio, otio_doc)
+    logger.info(
+        "Wrote OTIO '%s': %d clip(s), %d dissolve(s), %d marker(s), %.2fs",
+        out_otio,
+        sum(1 for item in v1_clips if item.get("OTIO_SCHEMA") == "Clip.2"),
+        transitions_added,
+        len(tl_markers),
+        cursor_frame / fps,
+    )
     return {
         "otio_path": str(out_otio),
         "video_clips": sum(1 for item in v1_clips if item.get("OTIO_SCHEMA") == "Clip.2"),
@@ -477,6 +518,9 @@ def build_enriched_otio(hook_spec: dict[str, Any]) -> dict[str, Any]:
         "emblem_sting_added": emblem_sting_added,
         "emblem_path": str(emblem_path) if emblem_path else "",
     }
+
+
+# === 3. OPERATOR RUN SHEET GENERATOR ===
 
 
 def write_run_sheet(
@@ -584,6 +628,9 @@ def write_run_sheet(
     return write_text_atomic(out_md, "\n".join(lines))
 
 
+# === 4. END-TO-END BUNDLE ORCHESTRATOR ===
+
+
 def build_hook_bundle(hook_json_path: str | Path) -> dict[str, Any]:
     """Build the complete Resolve Free bundle (optional PreCut WAV + .drfx + .otio + Run Sheet)."""
     hpath = Path(hook_json_path)
@@ -591,6 +638,7 @@ def build_hook_bundle(hook_json_path: str | Path) -> dict[str, Any]:
     tl_cfg = spec.get("timeline") or {}
     paths = spec.get("paths") or {}
     artifacts = dict(spec.get("artifacts") or {})
+    logger.info("Starting bundle build for hook '%s' (%s)", spec.get("slug"), hpath)
 
     # Optional multi-section PreCut WAV (e.g., documentary/trailer J-cuts)
     precut_slices = tl_cfg.get("precut_slices") or []
@@ -636,6 +684,9 @@ def build_hook_bundle(hook_json_path: str | Path) -> dict[str, Any]:
         "brand_audit": brand_audit,
         "run_sheet": str(run_sheet_path),
     }
+
+
+# === 5. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:

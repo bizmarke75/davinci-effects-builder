@@ -1,4 +1,22 @@
-"""Zero-dependency local HTTP API and Web Studio UI server for DaVinci Effects Builder."""
+"""Zero-dependency local HTTP API and Web Studio UI server for DaVinci Effects Builder.
+
+Purpose:
+    Serve the browser-based 337 West FX Studio UI (`web/index.html`) and expose
+    local REST endpoints for inspecting HMS runs, importing hooks, editing per-shot
+    FX stacks, auditing BIZMARKE brand compliance, compiling `.drfx`/`.otio` bundles,
+    running local FFmpeg mastering, and opening folders within allowed workspace roots.
+
+Inputs / Outputs:
+    - HTTP GET/POST requests with JSON bodies on `127.0.0.1:<port>`.
+    - Persists changes atomically via `ConfigStore` and `atomic_io`; returns JSON responses.
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.*` modules.
+
+CLI Usage:
+    python -m dveb.web_studio --selftest
+    python -m dveb ui [--port 8765] [--no-browser]
+"""
 
 from __future__ import annotations
 
@@ -46,11 +64,16 @@ from dveb.otio_enricher import build_hook_bundle
 logger = logging.getLogger(__name__)
 
 
+# === 1. STATIC ASSET & OS EXPLORER HELPERS ===
+
+
 def _web_root_dir() -> Path:
+    """Return the `web/` static asset directory sibling to the `dveb/` package."""
     return Path(__file__).resolve().parent.parent / "web"
 
 
 def _open_in_file_manager(target: Path) -> None:
+    """Open a validated local directory in Windows Explorer, Finder, or xdg-open."""
     if not target.exists():
         raise FileNotFoundError(f"Path does not exist: {target}")
     if sys.platform.startswith("win"):
@@ -62,6 +85,7 @@ def _open_in_file_manager(target: Path) -> None:
 
 
 def _enrich_hook_for_ui(spec: dict[str, Any], pipeline_root: str | Path | None = None) -> dict[str, Any]:
+    """Attach computed `_live` status/export/brand-audit metadata without mutating `hook.json`."""
     paths = spec.get("paths") or {}
     export_dir = Path(paths.get("export_dir") or "")
     masters_dir = Path(paths.get("masters_dir") or "")
@@ -93,6 +117,7 @@ def _enrich_hook_for_ui(spec: dict[str, Any], pipeline_root: str | Path | None =
     )
     out = dict(spec)
     out["brand"] = {**default_brand_config(), **(spec.get("brand") or {})}
+    # `_live` is stripped before saving hook.json so volatile filesystem state never pollutes disk specs.
     out["_live"] = {
         "exports": exports,
         "masters": masters,
@@ -103,6 +128,9 @@ def _enrich_hook_for_ui(spec: dict[str, Any], pipeline_root: str | Path | None =
         "brand_audit": audit_brand_compliance(out, pipeline_root=pipeline_root),
     }
     return out
+
+
+# === 2. HTTP SERVER & REST REQUEST HANDLER ===
 
 
 class StudioServer(ThreadingHTTPServer):
@@ -128,6 +156,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        # Disable browser caching so edits to web/index.html or hook.json show immediately on refresh.
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -140,6 +169,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        # Disable browser caching so edits to web/index.html or hook.json show immediately on refresh.
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -249,7 +279,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if not raw_path:
                     raise ValueError("Missing path")
                 target = Path(raw_path).expanduser().resolve()
-                # Restrict explorer opening strictly to pipeline_root, hms_root, or local_videos_dir
+                # Security boundary: restrict Explorer launches strictly to configured workspace roots
+                # so untrusted HTTP payloads cannot open arbitrary OS locations.
                 allowed_roots = [
                     Path(cfg.pipeline_root).expanduser().resolve(),
                     Path(cfg.hms_root).expanduser().resolve(),
@@ -259,6 +290,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     raise PermissionError(f"Path outside configured workspace roots: {target}")
                 target.mkdir(parents=True, exist_ok=True)
                 _open_in_file_manager(target)
+                logger.info("Opened workspace folder via UI: %s", target)
                 self._send_json({"ok": True, "opened": str(target)})
                 return
 
@@ -321,6 +353,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+# === 3. SERVER ENTRYPOINT ===
+
+
 def run_server(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -341,6 +376,9 @@ def run_server(
         print("\n[dveb] Shutting down Web Studio.")
     finally:
         httpd.server_close()
+
+
+# === 4. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:
@@ -383,6 +421,7 @@ def run_selftest() -> bool:
             t = threading.Thread(target=httpd.serve_forever, daemon=True)
             t.start()
             try:
+                # Bypass system HTTP proxies explicitly so loopback requests succeed inside sandboxes/VPNs.
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 base = f"http://127.0.0.1:{port}"
                 with opener.open(f"{base}/api/state", timeout=5) as resp:

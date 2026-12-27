@@ -1,4 +1,22 @@
-"""BIZMARKE — THE BLACK SIGNAL brand asset discovery, typography helpers, and 10% crimson audit."""
+"""BIZMARKE — THE BLACK SIGNAL brand asset discovery, typography helpers, and 10% crimson audit.
+
+Purpose:
+    Enforce the 70/20/10 Brand Bible (black/gunmetal foundation, bone-white identity,
+    <=10% crimson accent), discover standalone Direction B emblem & watermark PNGs
+    under `<pipeline_root>/Brand_Assets/`, escape fonts/text safely for FFmpeg
+    `drawtext`, and audit `hook.json` specs for lane compliance.
+
+Inputs / Outputs:
+    - Reads `<pipeline_root>/Brand_Assets/` and `hook.json` dicts.
+    - Returns asset discovery dicts, resolved PNG paths, escaped filter strings,
+      and structured compliance audit reports (`ok`, `level`, `warnings`, `infos`).
+
+Dependencies:
+    Python 3.10+ standard library plus `dveb.atomic_io` and `dveb.config`.
+
+CLI Usage:
+    python -m dveb.brand_assets --selftest
+"""
 
 from __future__ import annotations
 
@@ -13,10 +31,14 @@ from dveb.config import win_to_colab_path
 
 logger = logging.getLogger(__name__)
 
+
+# === 1. BRAND CONSTANTS & PALETTE LOCKS ===
+
 BRAND_NAME = "BIZMARKE"
 BRAND_UNIVERSE = "THE BLACK SIGNAL"
 BRAND_TAGLINE = "ONE VOICE. TWO NIGHTMARES."
 
+# 70/20/10 color architecture: 70% dark foundation, 20% bone-white identity, <=10% crimson accent.
 BRAND_PALETTE = {
     "black": "#000000",
     "near_black": "#080808",
@@ -71,6 +93,9 @@ def default_brand_config() -> dict[str, Any]:
     }
 
 
+# === 2. BRAND ASSET DISCOVERY & RESOLUTION ===
+
+
 def ensure_brand_assets_dir(pipeline_root: str | Path, create: bool = True) -> Path:
     """Return `<pipeline_root>/Brand_Assets/` and optionally seed its drop instructions README."""
     brand_dir = Path(pipeline_root).expanduser() / "Brand_Assets"
@@ -79,6 +104,7 @@ def ensure_brand_assets_dir(pipeline_root: str | Path, create: bool = True) -> P
         readme = brand_dir / "README.txt"
         if not readme.is_file():
             write_text_atomic(readme, BRAND_ASSETS_README)
+            logger.debug("Seeded Brand_Assets drop guide: %s", readme)
     return brand_dir
 
 
@@ -87,6 +113,7 @@ def discover_brand_assets(pipeline_root: str | Path) -> dict[str, Any]:
     brand_dir = Path(pipeline_root).expanduser() / "Brand_Assets"
     png_files: list[Path] = []
     if brand_dir.is_dir():
+        # Filter out 0-byte placeholders so broken PNG drops never crash FFmpeg overlay graphs.
         png_files = sorted(
             p for p in brand_dir.iterdir() if p.is_file() and p.suffix.lower() == ".png" and p.stat().st_size > 0
         )
@@ -97,6 +124,7 @@ def discover_brand_assets(pipeline_root: str | Path) -> dict[str, Any]:
     exact_emblem = brand_dir / EMBLEM_FILENAME
     exact_wm = brand_dir / WATERMARK_FILENAME
 
+    # Emblem priority: exact canonical name -> keyword match -> first valid PNG in folder.
     if exact_emblem.is_file() and exact_emblem.stat().st_size > 0:
         emblem = exact_emblem
     else:
@@ -108,6 +136,7 @@ def discover_brand_assets(pipeline_root: str | Path) -> dict[str, Any]:
         if emblem is None and png_files:
             emblem = png_files[0]
 
+    # Watermark priority: exact watermark filename -> keyword match -> fall back to emblem PNG.
     if exact_wm.is_file() and exact_wm.stat().st_size > 0:
         watermark = exact_wm
     else:
@@ -118,6 +147,13 @@ def discover_brand_assets(pipeline_root: str | Path) -> dict[str, Any]:
         if watermark is None:
             watermark = emblem
 
+    logger.debug(
+        "Brand assets scan (%s): %d PNG(s), emblem=%s, watermark=%s",
+        brand_dir,
+        len(png_files),
+        emblem.name if emblem else "none",
+        watermark.name if watermark else "none",
+    )
     return {
         "brand_dir": str(brand_dir),
         "colab_brand_dir": win_to_colab_path(brand_dir),
@@ -143,7 +179,7 @@ def resolve_emblem_path(hook_spec: dict[str, Any], pipeline_root: str | Path | N
         assets = discover_brand_assets(pipeline_root)
         if assets["emblem_png"]:
             return Path(assets["emblem_png"])
-    # Infer pipeline_root from hook_dir (<pipeline_root>/Hooks/<slug>)
+    # Infer pipeline_root from canonical layout: <pipeline_root>/Hooks/<slug>.
     hook_dir = (hook_spec.get("paths") or {}).get("hook_dir")
     if hook_dir:
         inferred = Path(hook_dir).parent.parent
@@ -167,14 +203,19 @@ def resolve_watermark_path(hook_spec: dict[str, Any], pipeline_root: str | Path 
     return resolve_emblem_path(hook_spec, pipeline_root=inferred_root)
 
 
+# === 3. FFMPEG TYPOGRAPHY ESCAPING ===
+
+
 def find_industrial_font_path() -> Path | None:
     """Locate a built-in condensed/industrial sans-serif TTF font on Windows or Linux for FFmpeg drawtext."""
     candidates: list[Path] = []
+    # Check Windows system fonts first (Bahnschrift matches the sharp industrial brand look).
     windir = os.environ.get("WINDIR") or r"C:\Windows"
     win_fonts = Path(windir) / "Fonts"
     if win_fonts.is_dir():
         for name in ("bahnschrift.ttf", "segoeuib.ttf", "arialbd.ttf", "impact.ttf", "arial.ttf"):
             candidates.append(win_fonts / name)
+    # Linux fallback paths keep Google Colab GPU renders visually consistent.
     for linux_font in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -184,18 +225,23 @@ def find_industrial_font_path() -> Path | None:
         candidates.append(Path(linux_font))
     for path in candidates:
         if path.is_file():
+            logger.debug("Selected industrial drawtext font: %s", path)
             return path
+    logger.warning("No industrial TTF font found; FFmpeg drawtext will rely on Fontconfig default.")
     return None
 
 
 def ffmpeg_escape_font_path(font_path: Path) -> str:
     """Escape a Windows or POSIX font path for FFmpeg `drawtext=fontfile='...'`."""
+    # FFmpeg filtergraph syntax treats ':' as an option separator, so Windows "C:/..."
+    # drive letters must be escaped as "C\:/..." inside fontfile='...'.
     posix = str(font_path).replace("\\", "/")
     return posix.replace(":", "\\:")
 
 
 def ffmpeg_escape_drawtext(text: str) -> str:
     """Escape text cleanly for FFmpeg `drawtext=text='...'`."""
+    # Escape backslashes first, then FFmpeg option/expansion characters (: ' %).
     return (
         str(text or "")
         .replace("\\", "\\\\")
@@ -203,6 +249,9 @@ def ffmpeg_escape_drawtext(text: str) -> str:
         .replace("'", "\\'")
         .replace("%", "\\%")
     )
+
+
+# === 4. 10% CRIMSON COMPLIANCE AUDIT ===
 
 
 def audit_brand_compliance(
@@ -239,13 +288,14 @@ def audit_brand_compliance(
             crimson_flash_shots += 1
         if has_crimson_flare:
             crimson_flare_shots += 1
+        # Strong red halation counts as crimson-heavy only in PUBLIC_EXECUTION, which should stay cold blue-black.
         if has_crimson_flash or has_crimson_flare or (has_strong_red_hal and lane == "PUBLIC_EXECUTION"):
             crimson_heavy_shots += 1
 
     total_shots = max(1, len(shots))
     crimson_ratio = round(crimson_heavy_shots / total_shots, 3)
 
-    # 10% Crimson Accent Rule enforcement by lane
+    # Enforce lane-specific 10% Crimson Accent rules so hooks never look red-washed.
     if lane == "PUBLIC_EXECUTION":
         if crimson_flash_shots > 0 or crimson_flare_shots > 0:
             warnings.append(
@@ -260,7 +310,7 @@ def audit_brand_compliance(
                 "Keep crimson accents selective (climaxes/bridges) so footage stays dark 70/20/10 instead of red-washed."
             )
 
-    # Title card palette & typography lock
+    # Title card palette lock check against #BC151D, #8C151D, or #D6D0C5.
     if tc.get("enabled"):
         accent = str(tc.get("accent_hex") or "#BC151D").upper()
         if accent not in APPROVED_ACCENT_HEXES:
@@ -268,7 +318,7 @@ def audit_brand_compliance(
                 f"Title accent color {accent} is outside BIZMARKE Brand Bible locks (#BC151D, #8C151D, #D6D0C5)."
             )
 
-    # Direction B emblem availability check
+    # Direction B emblem availability check (non-blocking info when absent).
     emblem = resolve_emblem_path(hook_spec, pipeline_root=pipeline_root)
     if emblem is None:
         infos.append(
@@ -278,13 +328,20 @@ def audit_brand_compliance(
     else:
         infos.append(f"Direction B emblem active: {emblem.name}")
 
-    # 337 West Catalog / Provenance metadata note
+    # 337 West Catalog / release provenance metadata check.
     if not str(brand.get("catalog_track_id") or "").strip():
         infos.append("Optional: link a 337 West Catalog / Suno Track ID for release provenance tracking.")
     cover = str(brand.get("cover_art_path") or "").strip()
     if cover and not Path(cover).expanduser().is_file():
         warnings.append(f"Linked cover art path does not exist: {cover}")
 
+    logger.debug(
+        "Brand audit lane=%s crimson_ratio=%.3f warnings=%d emblem_active=%s",
+        lane,
+        crimson_ratio,
+        len(warnings),
+        emblem is not None,
+    )
     return {
         "ok": len(warnings) == 0,
         "level": "pass" if len(warnings) == 0 else "warn",
@@ -295,6 +352,9 @@ def audit_brand_compliance(
         "warnings": warnings,
         "infos": infos,
     }
+
+
+# === 5. SELFTEST & CLI ===
 
 
 def run_selftest() -> bool:
