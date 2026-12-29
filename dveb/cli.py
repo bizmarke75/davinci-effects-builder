@@ -182,8 +182,10 @@ def _cmd_finish(args: argparse.Namespace, store: ConfigStore) -> int:
         encoder=args.encoder,
         crf_override=args.crf,
         apply_watermark=args.watermark,
+        audio_codec=args.audio_codec,
     )
     print(f"Finished local master for '{report['slug']}':")
+    print(f"  Audio codec:   {report['audio_codec']}")
     for label, info in report["outputs"].items():
         mb = info["bytes"] / (1024 * 1024)
         print(f"  {label:<14} {info['path']} ({mb:.2f} MB)")
@@ -326,6 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--watermark", action=argparse.BooleanOptionalAction, default=None, help="Overlay Direction B corner watermark on 1080p master")
     p_fin.add_argument("--copy-videos", action=argparse.BooleanOptionalAction, default=None, help="Copy 1080p master to Videos folder")
     p_fin.add_argument("--encoder", choices=["libx264", "nvenc"], default="libx264", help="H.264 encoder")
+    p_fin.add_argument(
+        "--audio-codec",
+        choices=["aac_hq", "pcm_copy", "flac", "aac_mf"],
+        default=None,
+        help="Master audio codec: aac_hq (384k twoloop, no IS/PNS), pcm_copy (lossless 24-bit .mov), flac (lossless .mp4), or aac_mf (Windows 192k)",
+    )
     p_fin.add_argument("--crf", type=int, help="Override CRF/CQ quality value (default 14)")
     p_fin.add_argument("--pipeline-root", help="Override pipeline root")
 

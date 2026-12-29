@@ -452,6 +452,94 @@ class TestDvebPipeline(unittest.TestCase):
             self.assertGreaterEqual(c2_start, 4.0)
             self.assertLessEqual(c2_start + c2_dur, c2_avail)
 
+    def test_master_finisher_audio_codecs_and_no_double_aac(self) -> None:
+        from dveb.master_finisher import _audio_codec_args, _probe_audio_codec_name
+
+        # Verify clean AAC HQ flags and zero-re-encode stream copy args.
+        self.assertEqual(_audio_codec_args("copy"), ["-c:a", "copy"])
+        hq = _audio_codec_args("aac_hq", "320k")
+        self.assertIn("384k", hq)
+        self.assertIn("-aac_is", hq)
+        self.assertIn("0", hq)
+        self.assertIn("-aac_pns", hq)
+        self.assertIn("-cutoff", hq)
+        self.assertIn("20000", hq)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "03_resolve_export"
+            masters_dir = root / "04_masters"
+            export_dir.mkdir()
+            masters_dir.mkdir()
+            src = export_dir / "pcm_export.mov"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=1:size=1280x720:rate=24",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1:sample_rate=48000",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "pcm_s24le",
+                    str(src),
+                ],
+                check=True,
+            )
+            hook_json = root / "hook.json"
+            write_json_atomic(
+                hook_json,
+                {
+                    "slug": "audio_test",
+                    "paths": {"export_dir": str(export_dir), "masters_dir": str(masters_dir)},
+                    "mastering": {"local_crf": 23, "local_preset": "ultrafast"},
+                },
+            )
+
+            # 1. pcm_copy -> .mov keeps bit-exact pcm_s24le; Shorts encodes ONCE to aac_hq.
+            rep_pcm = finish_hook_master(
+                hook_json,
+                audio_codec="pcm_copy",
+                make_shorts=True,
+                make_square=False,
+                shorts_mode="center_crop",
+                copy_to_videos=False,
+            )
+            m_pcm = Path(rep_pcm["outputs"]["master_1080p"]["path"])
+            s_pcm = Path(rep_pcm["outputs"]["shorts_9x16"]["path"])
+            self.assertEqual(m_pcm.suffix, ".mov")
+            self.assertEqual(_probe_audio_codec_name(m_pcm), "pcm_s24le")
+            self.assertEqual(s_pcm.suffix, ".mp4")
+            self.assertEqual(_probe_audio_codec_name(s_pcm), "aac")
+
+            # 2. flac -> .mp4 master uses lossless FLAC; Shorts stream-copies FLAC with zero re-encode.
+            rep_flac = finish_hook_master(
+                hook_json,
+                audio_codec="flac",
+                make_shorts=True,
+                make_square=False,
+                shorts_mode="center_crop",
+                copy_to_videos=False,
+            )
+            m_flac = Path(rep_flac["outputs"]["master_1080p"]["path"])
+            s_flac = Path(rep_flac["outputs"]["shorts_9x16"]["path"])
+            self.assertEqual(m_flac.suffix, ".mp4")
+            self.assertEqual(_probe_audio_codec_name(m_flac), "flac")
+            self.assertEqual(s_flac.suffix, ".mp4")
+            self.assertEqual(_probe_audio_codec_name(s_flac), "flac")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

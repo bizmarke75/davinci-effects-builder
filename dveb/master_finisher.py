@@ -54,6 +54,32 @@ logger = logging.getLogger(__name__)
 # === 1. EXPORT DISCOVERY & EBU R128 LOUDNESS ===
 
 EXPORT_EXTENSIONS = {".mov", ".mp4", ".mkv"}
+# Supported mastering audio modes (all prevent double-AAC re-encoding on Shorts/Square).
+AUDIO_CODEC_CHOICES = ("aac_hq", "pcm_copy", "flac", "aac_mf")
+
+
+def _probe_audio_codec_name(media_path: Path) -> str:
+    """Return the first audio stream codec name via ffprobe (e.g., `pcm_s24le`, `aac`), or '' if none."""
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=nw=1:nk=1",
+            str(media_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    codec = (proc.stdout or "").strip().lower()
+    logger.debug("Probed source audio codec for %s: %r", media_path, codec)
+    return codec
 
 
 def find_latest_resolve_export(export_dir: str | Path) -> Path:
@@ -130,6 +156,51 @@ def _run_ffmpeg_atomic(cmd_template: list[str], out_path: Path) -> Path:
         raise
 
 
+def _audio_codec_args(
+    audio_codec: str,
+    audio_bitrate: str = "384k",
+    src_audio_codec: str = "",
+) -> list[str]:
+    """Return FFmpeg audio encoding/copy flags tailored to preserve dense metal/industrial mixes.
+
+    - `copy`: zero-loss stream copy (used by Shorts/Square when master already has MP4-safe audio).
+    - `pcm_copy`: bit-exact passthrough of Resolve's PCM inside `.mov` (re-encodes to pcm_s24le if non-PCM).
+    - `flac`: lossless FLAC inside `.mp4` (`-strict -2` required by FFmpeg MP4 muxer).
+    - `aac_mf`: Windows MediaFoundation AAC capped to 192k (its hard upper limit).
+    - `aac_hq`: high-bitrate FFmpeg AAC (`384k` when legacy `320k` default is passed) with
+      Intensity Stereo (`-aac_is 0`) and Perceptual Noise Substitution (`-aac_pns 0`) disabled
+      plus a 20 kHz cutoff so wide distorted guitars and cymbals stay crisp.
+    """
+    norm = (audio_codec or "aac_hq").strip().lower()
+    if norm == "copy":
+        return ["-c:a", "copy"]
+    if norm == "pcm_copy":
+        if src_audio_codec.startswith("pcm_"):
+            return ["-c:a", "copy"]
+        return ["-c:a", "pcm_s24le"]
+    if norm == "flac":
+        return ["-c:a", "flac", "-strict", "-2"]
+    if norm == "aac_mf":
+        # Windows MediaFoundation rejects bitrates above 192k for stereo 48 kHz AAC.
+        return ["-c:a", "aac_mf", "-b:a", "192k"]
+    # Upgrade legacy hook.json default ("320k") automatically to 384k for aac_hq.
+    br = "384k" if (norm == "aac_hq" and (audio_bitrate or "").lower() == "320k") else (audio_bitrate or "384k")
+    return [
+        "-c:a",
+        "aac",
+        "-b:a",
+        br,
+        "-aac_coder",
+        "twoloop",
+        "-aac_is",
+        "0",
+        "-aac_pns",
+        "0",
+        "-cutoff",
+        "20000",
+    ]
+
+
 def render_1080p_master(
     src_path: Path,
     out_path: Path,
@@ -137,17 +208,22 @@ def render_1080p_master(
     unsharp: str = "5:5:0.45:3:3:0.0",
     crf: int = 14,
     preset: str = "slow",
-    audio_bitrate: str = "320k",
+    audio_bitrate: str = "384k",
     encoder: str = "libx264",
     watermark_png: Path | None = None,
     watermark_opacity: float = 0.18,
     watermark_scale_pct: float = 0.085,
+    audio_codec: str = "aac_hq",
+    src_audio_codec: str = "",
 ) -> Path:
-    """Transcode a Resolve master export to crisp 1080p H.264 + 320k AAC with optional Direction B watermark."""
+    """Transcode a Resolve master export to crisp 1080p H.264 with configurable lossless/HQ audio."""
     w, h = (int(x) for x in resolution.lower().split("x"))
     vf_parts = [f"scale={w}:{h}:flags=lanczos"]
     if unsharp and unsharp.lower() != "none":
         vf_parts.append(f"unsharp={unsharp}")
+
+    faststart_args = ["-movflags", "+faststart"] if out_path.suffix.lower() in (".mp4", ".mov") else []
+    audio_args = _audio_codec_args(audio_codec, audio_bitrate=audio_bitrate, src_audio_codec=src_audio_codec)
 
     use_wm = watermark_png is not None and Path(watermark_png).is_file() and Path(watermark_png).stat().st_size > 0
     if use_wm:
@@ -174,12 +250,8 @@ def render_1080p_master(
             "-map",
             "0:a?",
             *_video_codec_args(encoder, crf, preset),
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            audio_bitrate,
+            *faststart_args,
+            *audio_args,
             "__OUT__",
         ]
     else:
@@ -193,12 +265,8 @@ def render_1080p_master(
             "-vf",
             ",".join(vf_parts),
             *_video_codec_args(encoder, crf, preset),
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            audio_bitrate,
+            *faststart_args,
+            *audio_args,
             "__OUT__",
         ]
     return _run_ffmpeg_atomic(cmd, out_path)
@@ -210,16 +278,19 @@ def render_vertical_shorts(
     mode: str = "blur_pillar",
     crf: int = 15,
     preset: str = "slow",
-    audio_bitrate: str = "320k",
+    audio_bitrate: str = "384k",
     encoder: str = "libx264",
     brand_title: str = "",
     artist_wordmark: str = BRAND_NAME,
     universe_subtitle: str = BRAND_UNIVERSE,
     tagline: str = BRAND_TAGLINE,
     emblem_png: Path | None = None,
+    audio_codec: str = "aac_hq",
 ) -> Path:
     """Render a 1080x1920 9:16 Shorts/Reels/TikTok hook master (`blur_pillar`, `center_crop`, or `bizmarke_branded`)."""
     norm_mode = (mode or "blur_pillar").lower()
+    faststart_args = ["-movflags", "+faststart"] if out_path.suffix.lower() in (".mp4", ".mov") else []
+    audio_args = _audio_codec_args(audio_codec, audio_bitrate=audio_bitrate)
     if norm_mode == "bizmarke_branded":
         font_path = find_industrial_font_path()
         font_opt = f"fontfile='{ffmpeg_escape_font_path(font_path)}':" if font_path else ""
@@ -282,12 +353,8 @@ def render_vertical_shorts(
             "-map",
             "0:a?",
             *_video_codec_args(encoder, crf, preset),
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            audio_bitrate,
+            *faststart_args,
+            *audio_args,
             "__OUT__",
         ]
         return _run_ffmpeg_atomic(cmd, out_path)
@@ -313,12 +380,8 @@ def render_vertical_shorts(
         str(src_path),
         *filter_args,
         *_video_codec_args(encoder, crf, preset),
-        "-movflags",
-        "+faststart",
-        "-c:a",
-        "aac",
-        "-b:a",
-        audio_bitrate,
+        *faststart_args,
+        *audio_args,
         "__OUT__",
     ]
     return _run_ffmpeg_atomic(cmd, out_path)
@@ -329,10 +392,13 @@ def render_square_promo(
     out_path: Path,
     crf: int = 15,
     preset: str = "slow",
-    audio_bitrate: str = "320k",
+    audio_bitrate: str = "384k",
     encoder: str = "libx264",
+    audio_codec: str = "aac_hq",
 ) -> Path:
     """Render a 1080x1080 1:1 feed promo master with clean center crop."""
+    faststart_args = ["-movflags", "+faststart"] if out_path.suffix.lower() in (".mp4", ".mov") else []
+    audio_args = _audio_codec_args(audio_codec, audio_bitrate=audio_bitrate)
     cmd = [
         "ffmpeg",
         "-y",
@@ -343,12 +409,8 @@ def render_square_promo(
         "-vf",
         "scale=1080:1080:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1080,unsharp=5:5:0.35:3:3:0.0",
         *_video_codec_args(encoder, crf, preset),
-        "-movflags",
-        "+faststart",
-        "-c:a",
-        "aac",
-        "-b:a",
-        audio_bitrate,
+        *faststart_args,
+        *audio_args,
         "__OUT__",
     ]
     return _run_ffmpeg_atomic(cmd, out_path)
@@ -368,6 +430,7 @@ def finish_hook_master(
     encoder: str = "libx264",
     crf_override: int | None = None,
     apply_watermark: bool | None = None,
+    audio_codec: str | None = None,
 ) -> dict[str, Any]:
     """Run local post-Resolve mastering for a hook, saving outputs to `04_masters/`."""
     hpath = Path(hook_json_path)
@@ -388,17 +451,34 @@ def finish_hook_master(
     preset = str(mcfg.get("local_preset", "slow"))
     target_res = str(mcfg.get("target_resolution", "1920x1080"))
     unsharp = str(mcfg.get("unsharp", "5:5:0.45:3:3:0.0"))
-    audio_br = str(mcfg.get("audio_bitrate", "320k"))
+    audio_br = str(mcfg.get("audio_bitrate", "384k"))
     s_mode = shorts_mode or str(mcfg.get("shorts_mode", "bizmarke_branded"))
+
+    a_codec = str(audio_codec or mcfg.get("audio_codec") or "aac_hq").strip().lower()
+    if a_codec not in AUDIO_CODEC_CHOICES:
+        raise ValueError(f"Unsupported audio_codec '{a_codec}'. Expected one of: {', '.join(AUDIO_CODEC_CHOICES)}")
+    src_acodec = _probe_audio_codec_name(src)
 
     want_wm = bool(brand_cfg.get("watermark_enabled", False)) if apply_watermark is None else bool(apply_watermark)
     wm_path = resolve_watermark_path(spec) if want_wm else None
     emblem_path = resolve_emblem_path(spec)
 
-    logger.info("Mastering hook '%s' from %s (encoder=%s, crf=%d, shorts=%s, square=%s)", slug, src, encoder, crf, make_shorts, make_square)
+    logger.info(
+        "Mastering hook '%s' from %s (encoder=%s, crf=%d, audio_codec=%s, src_audio=%s, shorts=%s, square=%s)",
+        slug,
+        src,
+        encoder,
+        crf,
+        a_codec,
+        src_acodec or "none",
+        make_shorts,
+        make_square,
+    )
     loudness = measure_loudness(src)
 
-    master_1080 = masters_dir / f"{slug}_1080p_Master.mp4"
+    # Raw 24-bit PCM requires QuickTime `.mov`; FLAC & AAC mux cleanly inside `.mp4`.
+    master_ext = ".mov" if a_codec == "pcm_copy" else ".mp4"
+    master_1080 = masters_dir / f"{slug}_1080p_Master{master_ext}"
     render_1080p_master(
         src_path=src,
         out_path=master_1080,
@@ -411,15 +491,22 @@ def finish_hook_master(
         watermark_png=wm_path,
         watermark_opacity=float(brand_cfg.get("watermark_opacity", 0.18)),
         watermark_scale_pct=float(brand_cfg.get("watermark_scale_pct", 0.085)),
+        audio_codec=a_codec,
+        src_audio_codec=src_acodec,
     )
     outputs: dict[str, Any] = {
         "master_1080p": {
             "path": str(master_1080),
             "bytes": master_1080.stat().st_size,
+            "audio_codec_used": a_codec,
             "watermark_applied": wm_path is not None,
             "probe": probe_media(master_1080),
         }
     }
+
+    # Prevent double-AAC re-encoding: when master_1080 holds lossless PCM (`.mov`), encode
+    # Shorts/Square MP4s ONCE with aac_hq; otherwise stream-copy audio straight from master_1080.
+    derived_acodec = "aac_hq" if a_codec == "pcm_copy" else "copy"
 
     if make_shorts:
         shorts_out = masters_dir / f"{slug}_9x16_Shorts.mp4"
@@ -436,10 +523,12 @@ def finish_hook_master(
             universe_subtitle=str(brand_cfg.get("universe_subtitle") or BRAND_UNIVERSE),
             tagline=str(brand_cfg.get("tagline") or BRAND_TAGLINE),
             emblem_png=emblem_path,
+            audio_codec=derived_acodec,
         )
         outputs["shorts_9x16"] = {
             "path": str(shorts_out),
             "mode": s_mode,
+            "audio_codec_used": derived_acodec,
             "emblem_embedded": bool(s_mode == "bizmarke_branded" and emblem_path is not None),
             "bytes": shorts_out.stat().st_size,
             "probe": probe_media(shorts_out),
@@ -454,9 +543,11 @@ def finish_hook_master(
             preset=preset,
             audio_bitrate=audio_br,
             encoder=encoder,
+            audio_codec=derived_acodec,
         )
         outputs["square_1x1"] = {
             "path": str(square_out),
+            "audio_codec_used": derived_acodec,
             "bytes": square_out.stat().st_size,
             "probe": probe_media(square_out),
         }
@@ -467,7 +558,8 @@ def finish_hook_master(
         vdir = Path(videos_dir).expanduser()
         vdir.mkdir(parents=True, exist_ok=True)
         dst_video = vdir / master_1080.name
-        tmp_copy = dst_video.with_name(f".{dst_video.stem}.tmp.mp4")
+        # Preserve output extension (.mov or .mp4) on sibling temp file for atomic copy.
+        tmp_copy = dst_video.with_name(f".{dst_video.stem}.tmp{dst_video.suffix}")
         try:
             shutil.copy2(master_1080, tmp_copy)
             commit_temp_file(tmp_copy, dst_video, min_bytes=1024)
@@ -482,6 +574,7 @@ def finish_hook_master(
         "finished_at": datetime.now(timezone.utc).isoformat(),
         "encoder": encoder,
         "crf": crf,
+        "audio_codec": a_codec,
         "loudness": loudness,
         "outputs": outputs,
         "copied_to_videos": copied_path,
@@ -502,6 +595,15 @@ def finish_hook_master(
 def run_selftest() -> bool:
     """Run isolated self-tests using a tiny 1-second synthetic FFmpeg clip."""
     try:
+        # Verify audio codec helper flags (no Intensity Stereo / PNS on aac_hq, caps aac_mf at 192k).
+        assert _audio_codec_args("copy") == ["-c:a", "copy"]
+        assert _audio_codec_args("pcm_copy", src_audio_codec="pcm_s24le") == ["-c:a", "copy"]
+        assert _audio_codec_args("pcm_copy", src_audio_codec="aac") == ["-c:a", "pcm_s24le"]
+        assert _audio_codec_args("flac") == ["-c:a", "flac", "-strict", "-2"]
+        assert _audio_codec_args("aac_mf", "320k") == ["-c:a", "aac_mf", "-b:a", "192k"]
+        hq_args = _audio_codec_args("aac_hq", "320k")
+        assert "384k" in hq_args and "-aac_is" in hq_args and "-aac_pns" in hq_args
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             export_dir = root / "03_resolve_export"

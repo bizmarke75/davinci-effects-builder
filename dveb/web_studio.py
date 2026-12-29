@@ -336,6 +336,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         encoder=str(body.get("encoder") or "libx264"),
                         crf_override=int(body["crf"]) if body.get("crf") is not None else None,
                         apply_watermark=body.get("apply_watermark"),
+                        audio_codec=body.get("audio_codec") or None,
                     )
                     updated_spec = read_json(hpath)
                     self._send_json({"ok": True, "report": report, "hook": _enrich_hook_for_ui(updated_spec, pipeline_root=cfg.pipeline_root)})

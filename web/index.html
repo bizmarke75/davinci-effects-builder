@@ -737,6 +737,12 @@
                     <option value="libx264">libx264 (CRF 14 Master)</option>
                     <option value="nvenc">NVIDIA NVENC (Fast GPU)</option>
                   </select>
+                  <select id="finAudioCodec">
+                    <option value="aac_hq">AAC HQ 384k (No IS/PNS, 1-Pass)</option>
+                    <option value="pcm_copy">Lossless 24-bit PCM (.mov YouTube)</option>
+                    <option value="flac">Lossless FLAC (.mp4)</option>
+                    <option value="aac_mf">Windows MediaFoundation AAC (192k)</option>
+                  </select>
                 </div>
               </div>
               <button class="primary" onclick="runLocalFinish()" ${live.exports.length ? "" : "disabled"}>Run Local Fast Finish</button>
@@ -899,6 +905,7 @@
         copy_to_videos: document.getElementById("finCopyVideos").checked,
         shorts_mode: document.getElementById("finShortsMode").value,
         encoder: document.getElementById("finEncoder").value,
+        audio_codec: document.getElementById("finAudioCodec").value,
       };
       log(`Running local FFmpeg post-Resolve master finish for ${ACTIVE_HOOK.slug}...`);
       try {
