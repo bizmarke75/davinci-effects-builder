@@ -432,9 +432,12 @@ def compile_effect_macro(
         z_terms: list[str] = [_fmt_num(base_z)]
 
         if ambient:
-            x_terms.append("sin(time*1.9)*0.0055")
-            y_terms.append("cos(time*2.3)*0.0055")
-            a_terms.append("sin(time*1.4)*0.45")
+            # Fusion `time` is measured in frames (e.g. 24 fps), NOT seconds:
+            # 0.047 rad/f (~0.18 Hz, 5.6s cycle), 0.057 rad/f (~0.22 Hz, 4.6s cycle),
+            # and 0.039 rad/f (~0.15 Hz, 6.7s cycle) yield smooth handheld breathing without tremor.
+            x_terms.append("sin(time*0.047)*0.0028")
+            y_terms.append("cos(time*0.057)*0.0022")
+            a_terms.append("sin(time*0.039)*0.18")
 
         if hits:
             pulse = _exp_pulse_sum(hits, decay)
@@ -1164,11 +1167,15 @@ def run_selftest() -> bool:
         # Compile full kitchen-sink macro enabling ALL 13 modules simultaneously
         all_on = {key: {**meta["defaults"], "enabled": True} for key, meta in FX_MODULE_CATALOG.items()}
         all_on["halation"]["gain"] = 9.9  # Must be clamped to <= 0.38
+        all_on["beat_shake"]["ambient_drift"] = True
         lua = compile_effect_macro("KitchenSink_Test", all_on, hit_frames=[24, 96, 168], total_frames=240)
         assert validate_setting_lua(lua) == []
         assert "Gain = Input { Value = 0.38, }" in lua
         assert "ChannelBoolean" in lua and "ChannelBooleans" not in lua
         assert "Edges = Input { Value = 3, }" in lua
+        # Regression guard: ambient_drift must stay frame-domain smooth (~5s sway), never ~7-9 Hz tremor.
+        assert "sin(time*0.047)*0.0028" in lua
+        assert "sin(time*1.9)" not in lua and "cos(time*2.3)" not in lua
 
         title_lua = compile_title_macro("TestTitle", 'PUBLIC "PRETENDERS"', "BIZMARKE — THE BLACK SIGNAL")
         assert validate_setting_lua(title_lua) == []

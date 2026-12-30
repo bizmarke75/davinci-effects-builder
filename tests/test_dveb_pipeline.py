@@ -72,6 +72,18 @@ class TestDvebPipeline(unittest.TestCase):
         self.assertNotIn("Gain = Input { Value = 5", lua)
         self.assertNotIn("Gain = Input { Value = 4.5", lua)
 
+    def test_ambient_drift_uses_smooth_frame_frequencies(self) -> None:
+        stack = {key: {**meta["defaults"], "enabled": False} for key, meta in FX_MODULE_CATALOG.items()}
+        stack["film_grade"]["enabled"] = True
+        stack["beat_shake"] = {**FX_MODULE_CATALOG["beat_shake"]["defaults"], "enabled": True, "ambient_drift": True}
+        lua = compile_effect_macro("DriftTest", stack, hit_frames=[], total_frames=240)
+        self.assertEqual(validate_setting_lua(lua), [])
+        self.assertIn("sin(time*0.047)*0.0028", lua)
+        self.assertIn("cos(time*0.057)*0.0022", lua)
+        self.assertIn("sin(time*0.039)*0.18", lua)
+        self.assertNotIn("sin(time*1.9)", lua)
+        self.assertNotIn("cos(time*2.3)", lua)
+
     def test_title_card_escaping_and_frame0_safety(self) -> None:
         for style in ("black_signal", "documentary"):
             lua = compile_title_macro(
